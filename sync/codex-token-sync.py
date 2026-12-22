@@ -43,6 +43,9 @@ def load_config():
     config = {
         "SSH_TARGET": os.environ.get("CODEX_TOKEN_SYNC_SSH_TARGET", DEFAULT_SSH_TARGET),
         "SSH_OPTIONS": os.environ.get("CODEX_TOKEN_SYNC_SSH_OPTIONS", DEFAULT_SSH_OPTIONS),
+        "SSH_VIA": os.environ.get("CODEX_TOKEN_SYNC_SSH_VIA", ""),
+        "SSH_INNER_OPTIONS": os.environ.get(
+            "CODEX_TOKEN_SYNC_SSH_INNER_OPTIONS", "-T -o BatchMode=yes -o ConnectTimeout=10"),
         "BROKER_CMD": os.environ.get("CODEX_TOKEN_SYNC_BROKER_CMD", DEFAULT_BROKER_CMD),
         "BROKER_SCRIPT": os.environ.get("CODEX_TOKEN_SYNC_BROKER_SCRIPT", DEFAULT_BROKER_SCRIPT),
         "CLEAN_HISTORY": os.environ.get("CODEX_TOKEN_SYNC_CLEAN_HISTORY", "1"),
@@ -167,7 +170,15 @@ def acquire_local_lock():
 
 
 def run_ssh(config, remote_cmd, input_text=None, timeout=60):
-    cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [config["SSH_TARGET"], remote_cmd]
+    via = (config.get("SSH_VIA") or "").strip()
+    if not via:
+        cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [config["SSH_TARGET"], remote_cmd]
+    else:
+        # Chain through the jump host so the final host only ever sees the jump
+        # host's SSH client/login. The remote command is streamed on stdin.
+        inner = ["ssh"] + shlex.split(config["SSH_INNER_OPTIONS"]) + [config["SSH_TARGET"], remote_cmd]
+        inner_cmd = " ".join(shlex.quote(part) for part in inner)
+        cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [via, inner_cmd]
     return subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
 
 

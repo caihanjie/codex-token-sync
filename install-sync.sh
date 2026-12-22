@@ -5,6 +5,7 @@ SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INSTALL_DIR="${CODEX_TOKEN_SYNC_DIR:-$HOME/.local/codex-token-sync}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-token-sync"
 SSH_TARGET="${CODEX_TOKEN_SYNC_SSH_TARGET:-5090}"
+SSH_VIA="${CODEX_TOKEN_SYNC_SSH_VIA:-}"
 SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--T -o BatchMode=yes -o ConnectTimeout=10}"
 BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-}"
 TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
@@ -17,6 +18,7 @@ INSTALL_HOOK=1
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --ssh-target) shift; SSH_TARGET="$1" ;;
+    --ssh-via) shift; SSH_VIA="$1" ;;
     --ssh-options) shift; SSH_OPTIONS="$1" ;;
     --broker-cmd) shift; BROKER_CMD="$1" ;;
     --emails) shift; TARGET_EMAILS="$1" ;;
@@ -55,6 +57,7 @@ echo "Installed command: $HOME/.local/bin/refresh"
 
 cat > "$INSTALL_DIR/config" <<EOF
 SSH_TARGET=$SSH_TARGET
+SSH_VIA=$SSH_VIA
 SSH_OPTIONS=$SSH_OPTIONS
 BROKER_CMD=$BROKER_CMD
 BROKER_SCRIPT=$INSTALL_DIR/codex-token-broker.py
@@ -176,11 +179,20 @@ ensure_local_bin_in_path() {
 ensure_local_bin_in_path
 
 echo
-echo "Checking SSH to $SSH_TARGET (read-only; nothing is installed on the remote host)..."
-if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then
-  echo "SSH reachable. Broker script will be streamed over stdin on demand and nothing is left on $SSH_TARGET."
+if [ -n "$SSH_VIA" ]; then
+  echo "Checking SSH chain $SSH_VIA -> $SSH_TARGET (read-only; nothing is installed on either host)..."
+  if ssh $SSH_OPTIONS "$SSH_VIA" "ssh -T -o BatchMode=yes -o ConnectTimeout=10 $SSH_TARGET true" >/dev/null 2>&1; then
+    echo "SSH chain reachable. Broker runs via $SSH_VIA -> $SSH_TARGET using $SSH_VIA's login; nothing is left on $SSH_TARGET."
+  else
+    echo "Warning: SSH chain check failed. Fix SSH access before local tokens near expiry." >&2
+  fi
 else
-  echo "Warning: SSH check failed. Fix SSH access before local tokens near expiry." >&2
+  echo "Checking SSH to $SSH_TARGET (read-only; nothing is installed on the remote host)..."
+  if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then
+    echo "SSH reachable. Broker script will be streamed over stdin on demand and nothing is left on $SSH_TARGET."
+  else
+    echo "Warning: SSH check failed. Fix SSH access before local tokens near expiry." >&2
+  fi
 fi
 echo "Commands:"
 echo "  refresh list        # list managed accounts and mark the current Orca account"

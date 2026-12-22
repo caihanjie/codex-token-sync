@@ -69,6 +69,7 @@ refresh suixuan1128@gmail.com   # explicit refresh on 5090
 Config lives at `~/.local/codex-token-sync/config`:
 
 - `SSH_TARGET` (default `5090`)
+- `SSH_VIA` (optional jump host, e.g. `dmdsw`: runs the `ssh <SSH_TARGET>` command on that host so the final host only sees the jump host's login; `./install-sync.sh --ssh-via dmdsw`)
 - `SSH_OPTIONS` (default `-T -o BatchMode=yes -o ConnectTimeout=10`)
 - `BROKER_SCRIPT` (local path to `codex-token-broker.py`, streamed over SSH stdin)
 - `BROKER_CMD` (optional explicit remote command; empty = stream `BROKER_SCRIPT` via stdin)

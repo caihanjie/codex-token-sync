@@ -5,7 +5,7 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090), wit
 ## How it works
 
 - **5090 (broker)**: owns the refresh tokens. It reads `~/.ai_deck/accounts/codex/accounts/*.json` (and `~/.codex/auth.json` if current), refreshes via `https://auth.openai.com/oauth/token` when the access token has less than about 3 days left (broker skew defaults to 3 days + 1 hour, client gate 3 days), writes the new tokens back to the mirror snapshot and `~/.codex/auth.json`, and returns the fresh tokens as JSON.
-- **Local machines (74 / mac)**: a periodic job and the `codex` pre-exec hook scan `~/.codex/auth.json` and Orca managed `codex-accounts/*/home/auth.json`. If the account email is one of the managed accounts and its access token is within 3 days of expiry, they call the broker on 5090 over SSH and atomically update the local `auth.json`.
+- **Local machines (74 / mac)**: a periodic job and the `codex` pre-exec hook scan Orca managed `codex-accounts/*/home/auth.json` (macOS `~/Library/Application Support/orca`, Linux `~/.config/orca` / `~/.orca` / `$ORCA_USER_DATA_PATH`) and `~/.codex/auth.json`. Orca managed accounts are the primary target because `orca-codex-follow` points terminal `codex` at Orca's active managed home. If the account email is one of the managed accounts and its access token is within 3 days of expiry, they call the broker on 5090 over SSH and atomically update the local `auth.json`.
 - Local `refresh_token` is emptied by default (`STRIP_REFRESH_TOKEN=1`). This is done immediately on install (`--sanitize-only`, no SSH) and re-checked on every run, so local Codex can never consume/rotate the shared refresh token. Only 5090 refreshes.
 - Accounts not in the managed list (e.g. `hanjiecai.c@gmail.com`) are never touched.
 

@@ -110,32 +110,36 @@ def write_json_atomic(path, data, mode=0o600):
 
 
 def discover_auth_paths(config):
-    paths = []
     home = os.path.expanduser("~")
-    candidates = [os.path.join(home, ".codex", "auth.json")]
+    candidates = []
     roots = []
     if os.environ.get("ORCA_USER_DATA_PATH"):
         roots.append(os.environ["ORCA_USER_DATA_PATH"])
     if sys.platform == "darwin":
         roots.append(os.path.join(home, "Library", "Application Support", "orca"))
+        roots.append(os.path.join(home, "Library", "Application Support", "Orca"))
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
     roots.extend([os.path.join(xdg, "orca"), os.path.join(home, ".orca")])
     for root in roots:
         if not root:
             continue
-        candidates.extend(sorted(glob.glob(os.path.join(root, "codex-accounts", "*", "home", "auth.json"))))
+        for path in sorted(glob.glob(os.path.join(root, "codex-accounts", "*", "home", "auth.json"))):
+            candidates.append((path, "orca-managed"))
+    candidates.append((os.path.join(home, ".codex", "auth.json"), "system"))
     for pattern in config["EXTRA_AUTH_GLOBS"].split(":"):
         pattern = pattern.strip()
         if pattern:
-            candidates.extend(sorted(glob.glob(os.path.expanduser(pattern))))
+            for path in sorted(glob.glob(os.path.expanduser(pattern))):
+                candidates.append((path, "extra"))
+    results = []
     seen = set()
-    for path in candidates:
+    for path, label in candidates:
         real = os.path.realpath(path)
         if real in seen or not os.path.isfile(path):
             continue
         seen.add(real)
-        paths.append(path)
-    return paths
+        results.append((path, label))
+    return results
 
 
 def acquire_local_lock():
@@ -256,7 +260,7 @@ def main():
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
     config = load_config()
-    paths = discover_auth_paths(config)
+    discovered = discover_auth_paths(config)
     now = time.time()
     exit_code = 0
     actions = 0
@@ -266,7 +270,7 @@ def main():
         if lock_handle is None:
             return 0
 
-    for path in paths:
+    for path, source_label in discovered:
         try:
             with open(path) as fh:
                 data = json.load(fh)
@@ -278,12 +282,12 @@ def main():
         email = token_email(tokens, data.get("email"))
         if email not in config["emails"]:
             if args.status:
-                print(f"{path}: email={email or '<unknown>'} skipped (not managed)")
+                print(f"{path}: source={source_label} email={email or '<unknown>'} skipped (not managed)")
             continue
         exp = token_exp(tokens.get("access_token", ""))
         remaining = int(exp - now) if exp else -1
         if args.status:
-            print(f"{path}: email={email} remaining={remaining}s exp={iso_from_epoch(exp)} "
+            print(f"{path}: source={source_label} email={email} remaining={remaining}s exp={iso_from_epoch(exp)} "
                   f"refresh_stripped={not bool(tokens.get('refresh_token'))} "
                   f"would_sync={'yes' if (args.force or remaining <= config['sync_gate']) else 'no'}")
             continue

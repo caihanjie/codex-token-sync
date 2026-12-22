@@ -64,22 +64,16 @@ EOF
 echo "Installed: $INSTALL_DIR/codex-token-sync.py"
 echo "Config:    $INSTALL_DIR/config"
 
-if [ "$INSTALL_HOOK" -eq 1 ]; then
-  for follow_dir in \
-    "${ORCA_CODEX_FOLLOW_DIR:-}" \
-    "$HOME/.local/orca-codex-follow" \
-    "/mnt/data/hj/opt/orca-codex-follow"; do
-    [ -n "$follow_dir" ] || continue
-    if [ -d "$follow_dir/bin" ]; then
-      cat > "$follow_dir/pre-exec-hook" <<EOF
-#!/usr/bin/env bash
-"$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --once --quiet >/dev/null 2>&1 || true
-EOF
-      chmod +x "$follow_dir/pre-exec-hook"
-      echo "Installed pre-exec hook: $follow_dir/pre-exec-hook"
-    fi
-  done
-fi
+for follow_dir in \
+  "${ORCA_CODEX_FOLLOW_DIR:-}" \
+  "$HOME/.local/orca-codex-follow" \
+  "/mnt/data/hj/opt/orca-codex-follow"; do
+  [ -n "$follow_dir" ] || continue
+  if [ -f "$follow_dir/pre-exec-hook" ]; then
+    rm -f "$follow_dir/pre-exec-hook"
+    echo "Removed old pre-exec hook: $follow_dir/pre-exec-hook"
+  fi
+done
 
 if [ "$INSTALL_TIMER" -eq 1 ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -104,7 +98,7 @@ if [ "$INSTALL_TIMER" -eq 1 ]; then
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>86400</integer>
+  <key>StartInterval</key><integer>3600</integer>
   <key>StandardOutPath</key><string>$(xml_escape "$STATE_DIR/launchd.out.log")</string>
   <key>StandardErrorPath</key><string>$(xml_escape "$STATE_DIR/launchd.err.log")</string>
 </dict>
@@ -112,7 +106,7 @@ if [ "$INSTALL_TIMER" -eq 1 ]; then
 EOF
     launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
-    echo "Installed launchd agent: $PLIST (daily)"
+    echo "Installed launchd agent: $PLIST (every hour)"
   else
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       UNIT_DIR="$HOME/.config/systemd/user"
@@ -130,7 +124,7 @@ EOF
 Description=Periodic Codex token sync
 
 [Timer]
-OnCalendar=daily
+OnCalendar=hourly
 Persistent=true
 
 [Install]
@@ -138,15 +132,15 @@ WantedBy=timers.target
 EOF
       systemctl --user daemon-reload
       systemctl --user enable --now codex-token-sync.timer
-      echo "Installed systemd user timer: codex-token-sync.timer (daily)"
+      echo "Installed systemd user timer: codex-token-sync.timer (hourly)"
     elif command -v crontab >/dev/null 2>&1; then
-      LINE="0 4 * * * $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet >> $STATE_DIR/cron.log 2>&1 # codex-token-sync"
+      LINE="0 * * * * $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet >> $STATE_DIR/cron.log 2>&1 # codex-token-sync"
       TMP=$(mktemp)
       (crontab -l 2>/dev/null | grep -v '# codex-token-sync' || true) > "$TMP"
       echo "$LINE" >> "$TMP"
       crontab "$TMP"
       rm -f "$TMP"
-      echo "Installed crontab entry (daily 04:00)"
+      echo "Installed crontab entry (hourly)"
     else
       echo "Warning: no systemd --user or crontab found; relying on pre-exec hook only" >&2
     fi

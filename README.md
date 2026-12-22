@@ -9,11 +9,12 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090 for o
 - Only accounts whose `id_token` email is in `TARGET_EMAILS` are touched (default: `suixuan1128@gmail.com`, `wenjiawen0707@gmail.com`, `senzai2613@gmail.com`). `hanjiecai.c@gmail.com` and other accounts are never touched.
 - Local `refresh_token` is emptied by default (`STRIP_REFRESH_TOKEN=1`), immediately on install (`--sanitize-only`, no SSH) and re-checked every run, so local Orca/Codex can never self-refresh/rotate the shared refresh token.
 
-### Default sync: fetch-only, daily
+### Default sync: hourly, fetch all + auto-refresh only the active account
 
-- Daily timer (launchd / systemd user timer / cron) and the `codex` pre-exec hook run `codex-token-sync.py --once`.
-- If a local managed account's access token has <= 3 days remaining (or is expired), it calls the broker to **fetch the latest token from 5090 only** (no refresh is attempted on 5090).
-- The daily timer does not rotate tokens; `hanjiecai` stays untouched.
+- Hourly timer (launchd / systemd user timer / cron) runs `codex-token-sync.py --once`. There is no codex pre-exec hook.
+- Every managed account found locally is fetched (latest token from 5090, no refresh).
+- Only the currently enabled/active account (from Orca `orca account list --json` active Codex account; falls back to system `~/.codex`) is auto-refreshed when its token has less than 3 days left (broker `--refresh-if-needed --skew-seconds 259200`).
+- Other managed accounts remain fetch-only; non-managed accounts such as `hanjiecai` are untouched.
 
 ### Explicit refresh command
 
@@ -47,8 +48,7 @@ This installs:
 
 - `~/.local/codex-token-sync/codex-token-sync.py`, `codex-token-broker.py`, `refresh`, `config`
 - `~/.local/bin/refresh`
-- a pre-exec hook for `orca-codex-follow` if installed
-- a daily timer (launchd on macOS, systemd user timer or crontab on Linux)
+- a hourly timer (launchd on macOS, systemd user timer or crontab on Linux)
 - empties existing local `refresh_token` values for the 3 managed accounts (local only, no SSH)
 
 Verify:
@@ -68,7 +68,7 @@ Config lives at `~/.local/codex-token-sync/config`:
 - `BROKER_SCRIPT` (local path to `codex-token-broker.py`, streamed over SSH stdin)
 - `BROKER_CMD` (optional explicit remote command; empty = stream `BROKER_SCRIPT` via stdin)
 - `TARGET_EMAILS` (comma-separated)
-- `SYNC_GATE_SECONDS` (default `259200` = 3 days; fetch trigger window only)
+- `SYNC_GATE_SECONDS` (default `259200` = 3 days; auto-refresh threshold for the active account)
 - `STRIP_REFRESH_TOKEN` (`1`/`0`)
 - `CLEAN_HISTORY` (`1`/`0`)
 - `REFRESH_ACCOUNT` (optional default account for `refresh` without argument)
@@ -78,10 +78,9 @@ CLI:
 
 ```bash
 codex-token-sync.py --status
-codex-token-sync.py --once              # fetch-only, gated
-codex-token-sync.py --once --fetch-all  # fetch-only, bypass gate
-codex-token-sync.py --refresh           # refresh active account + fetch others
-codex-token-sync.py --refresh EMAIL     # refresh EMAIL + fetch others
+codex-token-sync.py --once              # fetch all managed accounts; auto-refresh active one if <3d
+codex-token-sync.py --refresh           # force-refresh active account + fetch others
+codex-token-sync.py --refresh EMAIL     # force-refresh EMAIL + fetch others
 codex-token-sync.py --sanitize-only     # empty local refresh_token only; no SSH
 ```
 

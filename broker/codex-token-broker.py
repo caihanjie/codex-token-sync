@@ -25,9 +25,7 @@ import urllib.request
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
 DEFAULT_EMAILS = "suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com"
-# Refresh slightly before the local sync gate (3 days) so a sync request from a
-# client always triggers a rotation on the canonical host.
-DEFAULT_REFRESH_SKEW_SECONDS = 3 * 24 * 3600 + 3600
+DEFAULT_REFRESH_SKEW_SECONDS = 3 * 24 * 3600
 
 
 def target_emails():
@@ -222,6 +220,8 @@ def main():
     parser.add_argument("--email", help="Account email to fetch/refresh")
     parser.add_argument("--refresh", "--force", dest="refresh", action="store_true",
                         help="Explicitly refresh this account using the stored refresh_token")
+    parser.add_argument("--refresh-if-needed", action="store_true",
+                        help="Refresh only when the access token has less than --skew-seconds left")
     parser.add_argument("--status", action="store_true", help="List accounts and expiries")
     parser.add_argument("--skew-seconds", type=int,
                         default=int(os.environ.get("CODEX_TOKEN_REFRESH_SKEW", str(DEFAULT_REFRESH_SKEW_SECONDS))))
@@ -306,7 +306,7 @@ def main():
             remaining = exp - time.time() if exp else -1
             refreshed = False
             refresh_time = None
-            if args.refresh:
+            if args.refresh or (args.refresh_if_needed and remaining <= args.skew_seconds):
                 refresh_token = tokens.get("refresh_token") or ""
                 if not refresh_token:
                     print(json.dumps({"ok": False, "error": "refresh_token missing on canonical host"}))

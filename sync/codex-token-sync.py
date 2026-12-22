@@ -216,12 +216,16 @@ def cleanup_remote(config):
         pass
 
 
-def ask_broker(config, email, refresh=False):
+def ask_broker(config, email, mode="fetch"):
+    """mode: fetch (no refresh), refresh (force), auto (refresh if near expiry)."""
     try:
+        extra = ""
+        if mode == "refresh":
+            extra = " --refresh"
+        elif mode == "auto":
+            extra = " --refresh-if-needed --skew-seconds " + str(int(config["sync_gate"]))
         if config["BROKER_CMD"].strip():
-            remote = "HISTFILE=/dev/null " + config["BROKER_CMD"] + " --email " + shlex.quote(email)
-            if refresh:
-                remote += " --refresh"
+            remote = "HISTFILE=/dev/null " + config["BROKER_CMD"] + " --email " + shlex.quote(email) + extra
             proc = run_ssh(config, remote, timeout=60)
         else:
             script_path = config["broker_script"]
@@ -230,9 +234,7 @@ def ask_broker(config, email, refresh=False):
             with open(script_path) as fh:
                 source = fh.read()
             remote = ("HISTFILE=/dev/null python3 - --ephemeral-marker " + EPHEMERAL_MARKER +
-                      " --email " + shlex.quote(email))
-            if refresh:
-                remote += " --refresh"
+                      " --email " + shlex.quote(email) + extra)
             proc = run_ssh(config, remote, input_text=source, timeout=60)
         stdout = proc.stdout.strip()
         if not stdout:
@@ -401,7 +403,7 @@ def main():
                 continue
             print(f"{e['path']}: source={e['source']} email={e['email']} remaining={e['remaining']}s "
                   f"exp={iso_from_epoch(e['exp'])} refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
-                  f"would_fetch={'yes' if (args.fetch_all or e['remaining'] <= config['sync_gate']) else 'no'}")
+                  f"near_expiry={'yes' if e['remaining'] <= config['sync_gate'] else 'no'}")
         return 0
 
     lock_handle = acquire_local_lock()
@@ -444,7 +446,7 @@ def main():
                     continue
                 action = "refreshed" if do_refresh else "fetched"
                 try:
-                    payload = ask_broker(config, email, refresh=do_refresh)
+                    payload = ask_broker(config, email, mode=("refresh" if do_refresh else "fetch"))
                     changed_any = False
                     for e in by_email.get(email, []):
                         if apply_payload(config, e, payload):
@@ -463,31 +465,33 @@ def main():
                         print(f"{email}: request failed: {exc}", file=sys.stderr)
             return exit_code
 
-        # Default fetch-only sync, gated by remaining access token lifetime.
-        emails_to_call = set()
-        for e in managed:
-            if args.fetch_all or e["remaining"] <= config["sync_gate"]:
-                emails_to_call.add(e["email"])
-        for email in sorted(emails_to_call):
+        # Default scheduled sync: fetch latest token for every managed account.
+        # Only the currently enabled/active account is auto-refreshed when its token
+        # has less than SYNC_GATE_SECONDS left; other accounts are fetch-only.
+        active_email = detect_active_email(config, entries)
+        emails_to_call = sorted(by_email.keys())
+        for email in emails_to_call:
+            mode = "auto" if (active_email and email == active_email) else "fetch"
             try:
-                payload = ask_broker(config, email, refresh=False)
+                payload = ask_broker(config, email, mode=mode)
                 changed_any = False
                 for e in by_email.get(email, []):
                     if apply_payload(config, e, payload):
                         changed_any = True
-                log(config, f"fetched {email} local_changed={changed_any}")
+                action = "refreshed" if payload.get("refreshed") else "fetched"
+                log(config, f"{action} {email} mode={mode} local_changed={changed_any}")
                 if not args.quiet:
                     exp = iso_from_epoch(payload.get("access_exp_epoch"))
-                    print(f"{email}: fetched latest token from 5090, access_exp={exp}")
+                    print(f"{email}: {action} latest token (mode={mode}), access_exp={exp}")
                     if payload.get("access_exp_epoch") and payload["access_exp_epoch"] <= time.time():
                         print(f"Warning: {email} token is expired; run: refresh {email}", file=sys.stderr)
             except Exception as exc:
                 exit_code = 1
-                log(config, f"ERROR fetch {email}: {exc}")
+                log(config, f"ERROR {mode} {email}: {exc}")
                 if not args.quiet:
-                    print(f"{email}: fetch failed: {exc}", file=sys.stderr)
+                    print(f"{email}: request failed: {exc}", file=sys.stderr)
         if not args.quiet and not emails_to_call:
-            print("No managed auth.json needs fetching right now.")
+            print("No managed auth.json found locally.")
         return exit_code
     finally:
         try:

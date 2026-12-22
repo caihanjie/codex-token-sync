@@ -13,18 +13,19 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090 for o
 
 - Hourly timer (launchd / systemd user timer / cron) runs `codex-token-sync.py --once`. There is no codex pre-exec hook.
 - Every managed account found locally is fetched (latest token from 5090, no refresh).
-- Only the currently enabled/active account (from Orca `orca account list --json` active Codex account; falls back to system `~/.codex`) is auto-refreshed when its token has less than 3 days left (broker `--refresh-if-needed --skew-seconds 259200`).
+- Only the currently enabled/active Orca account (from `orca account list --json` active Codex account; **no fallback to system `~/.codex`**) is auto-refreshed when its token has less than 3 days left (broker `--refresh-if-needed --skew-seconds 259200`). If Orca is unavailable or its active account is `system`, no account is auto-refreshed.
 - Other managed accounts remain fetch-only; non-managed accounts such as `hanjiecai` are untouched.
 
 ### Explicit refresh command
 
 ```bash
-refresh              # refresh the currently enabled Orca Codex account on 5090
-refresh <email>      # refresh a specific managed account on 5090
+refresh list         # list managed local accounts and mark the current Orca account
+refresh <email>      # refresh the specified managed account on 5090 (email is required)
 ```
 
-- `refresh` without an argument determines the currently enabled account from Orca (`orca account list --json` active Codex account; falls back to system `~/.codex`), and only refreshes that account on 5090.
-- Other managed accounts are fetch-only (they just pull whatever their latest token on 5090 is).
+- `refresh` requires an explicit account email; running it without arguments prints usage.
+- `refresh list` shows each managed local account's expiry/refresh-stripped state and which one is the current Orca account.
+- When refreshing one account, other managed accounts are fetch-only (they just pull whatever their latest token on 5090 is).
 - If the currently enabled account is not one of the managed accounts (e.g. `hanjiecai`), refresh is skipped for it.
 
 ### Cleanup on 5090
@@ -79,7 +80,7 @@ CLI:
 ```bash
 codex-token-sync.py --status
 codex-token-sync.py --once              # fetch all managed accounts; auto-refresh active one if <3d
-codex-token-sync.py --refresh           # force-refresh active account + fetch others
+codex-token-sync.py --refresh list      # list managed accounts + current Orca account
 codex-token-sync.py --refresh EMAIL     # force-refresh EMAIL + fetch others
 codex-token-sync.py --sanitize-only     # empty local refresh_token only; no SSH
 ```

@@ -42,6 +42,10 @@ cp "$SRC_DIR/broker/codex-token-broker.py" "$INSTALL_DIR/codex-token-broker.py"
 chmod +x "$INSTALL_DIR/codex-token-sync.py" "$INSTALL_DIR/codex-token-broker.py"
 cat > "$INSTALL_DIR/refresh" <<EOF
 #!/usr/bin/env bash
+if [ "\$#" -eq 0 ]; then
+  echo "Usage: refresh list | refresh <email>" >&2
+  exit 2
+fi
 exec "$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --refresh "\$@"
 EOF
 chmod +x "$INSTALL_DIR/refresh"
@@ -179,7 +183,7 @@ else
   echo "Warning: SSH check failed. Fix SSH access before local tokens near expiry." >&2
 fi
 echo "Commands:"
-echo "  refresh             # refresh the currently enabled Orca account on 5090"
-echo "  refresh <email>     # refresh a specific managed account on 5090"
+echo "  refresh list        # list managed accounts and mark the current Orca account"
+echo "  refresh <email>     # refresh the specified managed account on 5090"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet   # hourly sync: fetch all, auto-refresh active if <3d"

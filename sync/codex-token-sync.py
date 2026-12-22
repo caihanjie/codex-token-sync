@@ -350,41 +350,55 @@ def find_orca_cli():
     return None
 
 
-def detect_active_email(config, entries):
+def detect_active_email(config):
+    """Return the email of Orca's active Codex account, or "" if unavailable/not managed.
+    Never falls back to the system ~/.codex account."""
     if config["refresh_account"]:
         return config["refresh_account"]
     cli = find_orca_cli()
-    if cli:
-        try:
-            proc = subprocess.run([cli, "account", "list", "--json"],
-                                  capture_output=True, text=True, timeout=8)
-            data = json.loads(proc.stdout) if proc.stdout.strip() else {}
-            codex = data.get("result", {}).get("codex", {}) or data.get("codex", {}) or {}
-            active_id = codex.get("activeAccountId")
-            if active_id:
-                for account in codex.get("accounts", []):
-                    if account.get("id") == active_id:
-                        email = (account.get("email") or "").lower()
-                        if email:
-                            return email
-            else:
-                for entry in entries:
-                    if entry["source"] == "system" and entry["email"]:
-                        return entry["email"]
-        except Exception:
-            pass
-    for entry in entries:
-        if entry["source"] == "system" and entry["email"]:
-            return entry["email"]
+    if not cli:
+        return ""
+    try:
+        proc = subprocess.run([cli, "account", "list", "--json"],
+                              capture_output=True, text=True, timeout=8)
+        data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+        codex = data.get("result", {}).get("codex", {}) or data.get("codex", {}) or {}
+        active_id = codex.get("activeAccountId")
+        if not active_id:
+            return ""
+        for account in codex.get("accounts", []):
+            if account.get("id") == active_id:
+                return (account.get("email") or "").lower()
+    except Exception:
+        pass
     return ""
+
+
+def print_list(config, entries):
+    active_email = detect_active_email(config)
+    print(f"Current Orca account: {active_email or '<none/managed unavailable>'}")
+    seen = set()
+    for e in entries:
+        if e["email"] not in config["emails"]:
+            continue
+        key = (e["email"], e["path"])
+        if key in seen:
+            continue
+        seen.add(key)
+        marker = " (CURRENT)" if active_email and e["email"] == active_email else ""
+        print(f"{e['email']}{marker}: source={e['source']} remaining={e['remaining']}s "
+              f"exp={iso_from_epoch(e['exp'])} refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
+              f"path={e['path']}")
+    if not seen:
+        print("No managed local auth.json found.")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true", help="Fetch-only sync once (default)")
     parser.add_argument("--fetch-all", action="store_true", help="Fetch-only sync bypassing the 3-day gate")
-    parser.add_argument("--refresh", nargs="?", const="__active__", default=None, metavar="EMAIL",
-                        help="Refresh the specified account, or the currently active/enabled account")
+    parser.add_argument("--refresh", default=None, metavar="EMAIL",
+                        help="Refresh the specified account (EMAIL), or use 'list' to show accounts and the current account")
     parser.add_argument("--status", action="store_true", help="Show discovered auth files without contacting remote")
     parser.add_argument("--sanitize-only", action="store_true",
                         help="Only empty refresh_token in matching local auth files; never contacts the remote host")
@@ -406,6 +420,15 @@ def main():
                   f"near_expiry={'yes' if e['remaining'] <= config['sync_gate'] else 'no'}")
         return 0
 
+    if args.refresh is not None and args.refresh.strip().lower() == "list":
+        print_list(config, entries)
+        return 0
+
+    if args.refresh is not None and not args.refresh.strip():
+        if not args.quiet:
+            print("Usage: refresh list | refresh <email>", file=sys.stderr)
+        return 2
+
     lock_handle = acquire_local_lock()
     if lock_handle is None:
         return 0
@@ -425,25 +448,21 @@ def main():
             by_email.setdefault(e["email"], []).append(e)
 
         if args.refresh is not None:
-            target = args.refresh
-            if target == "__active__":
-                target = detect_active_email(config, entries)
-            target = (target or "").lower()
-            emails_to_call = set(by_email.keys())
-            if target:
-                emails_to_call.add(target)
+            target = (args.refresh or "").strip().lower()
             if not target:
                 if not args.quiet:
-                    print("Could not determine the currently enabled account; use: refresh <email>", file=sys.stderr)
-                exit_code = 1
-            elif target not in config["emails"]:
+                    print("Usage: refresh list | refresh <email>", file=sys.stderr)
+                return 2
+            emails_to_call = set(by_email.keys())
+            emails_to_call.add(target)
+            if target not in config["emails"]:
                 if not args.quiet:
-                    print(f"Currently enabled account {target} is not managed; skipping refresh of it.", file=sys.stderr)
+                    print(f"Account {target} is not managed; refusing to refresh. Use: refresh list", file=sys.stderr)
                 exit_code = 1
             for email in sorted(emails_to_call):
-                do_refresh = (email == target and target in config["emails"])
                 if email not in config["emails"]:
                     continue
+                do_refresh = (email == target)
                 action = "refreshed" if do_refresh else "fetched"
                 try:
                     payload = ask_broker(config, email, mode=("refresh" if do_refresh else "fetch"))
@@ -468,7 +487,7 @@ def main():
         # Default scheduled sync: fetch latest token for every managed account.
         # Only the currently enabled/active account is auto-refreshed when its token
         # has less than SYNC_GATE_SECONDS left; other accounts are fetch-only.
-        active_email = detect_active_email(config, entries)
+        active_email = detect_active_email(config)
         emails_to_call = sorted(by_email.keys())
         for email in emails_to_call:
             mode = "auto" if (active_email and email == active_email) else "fetch"

@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+INSTALL_DIR="${CODEX_TOKEN_SYNC_DIR:-$HOME/.local/codex-token-sync}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-token-sync"
+SSH_TARGET="${CODEX_TOKEN_SYNC_SSH_TARGET:-5090}"
+SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--o BatchMode=yes -o ConnectTimeout=10}"
+BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-python3 \$HOME/.local/bin/codex-token-broker.py}"
+TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
+SYNC_GATE_SECONDS="${CODEX_TOKEN_SYNC_GATE_SECONDS:-259200}"
+STRIP_REFRESH_TOKEN="${CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN:-1}"
+INSTALL_TIMER=1
+INSTALL_HOOK=1
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --ssh-target) shift; SSH_TARGET="$1" ;;
+    --ssh-options) shift; SSH_OPTIONS="$1" ;;
+    --broker-cmd) shift; BROKER_CMD="$1" ;;
+    --emails) shift; TARGET_EMAILS="$1" ;;
+    --gate-seconds) shift; SYNC_GATE_SECONDS="$1" ;;
+    --keep-refresh-token) STRIP_REFRESH_TOKEN=0 ;;
+    --no-timer) INSTALL_TIMER=0 ;;
+    --no-hook) INSTALL_HOOK=0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+PYTHON=$(command -v python3 || true)
+if [ -z "$PYTHON" ]; then
+  echo "python3 is required" >&2
+  exit 1
+fi
+
+mkdir -p "$INSTALL_DIR" "$STATE_DIR"
+cp "$SRC_DIR/sync/codex-token-sync.py" "$INSTALL_DIR/codex-token-sync.py"
+chmod +x "$INSTALL_DIR/codex-token-sync.py"
+
+cat > "$INSTALL_DIR/config" <<EOF
+SSH_TARGET=$SSH_TARGET
+SSH_OPTIONS=$SSH_OPTIONS
+BROKER_CMD=$BROKER_CMD
+TARGET_EMAILS=$TARGET_EMAILS
+SYNC_GATE_SECONDS=$SYNC_GATE_SECONDS
+STRIP_REFRESH_TOKEN=$STRIP_REFRESH_TOKEN
+EOF
+
+echo "Installed: $INSTALL_DIR/codex-token-sync.py"
+echo "Config:    $INSTALL_DIR/config"
+
+if [ "$INSTALL_HOOK" -eq 1 ]; then
+  for follow_dir in \
+    "${ORCA_CODEX_FOLLOW_DIR:-}" \
+    "$HOME/.local/orca-codex-follow" \
+    "/mnt/data/hj/opt/orca-codex-follow"; do
+    [ -n "$follow_dir" ] || continue
+    if [ -d "$follow_dir/bin" ]; then
+      cat > "$follow_dir/pre-exec-hook" <<EOF
+#!/usr/bin/env bash
+"$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --once --quiet >/dev/null 2>&1 || true
+EOF
+      chmod +x "$follow_dir/pre-exec-hook"
+      echo "Installed pre-exec hook: $follow_dir/pre-exec-hook"
+    fi
+  done
+fi
+
+if [ "$INSTALL_TIMER" -eq 1 ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    PLIST="$HOME/Library/LaunchAgents/com.caihanjie.codex-token-sync.plist"
+    mkdir -p "$(dirname "$PLIST")"
+    cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.caihanjie.codex-token-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PYTHON</string>
+    <string>$INSTALL_DIR/codex-token-sync.py</string>
+    <string>--once</string>
+    <string>--quiet</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>900</integer>
+  <key>StandardOutPath</key><string>$STATE_DIR/launchd.out.log</string>
+  <key>StandardErrorPath</key><string>$STATE_DIR/launchd.err.log</string>
+</dict>
+</plist>
+EOF
+    launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST"
+    echo "Installed launchd agent: $PLIST (every 900s)"
+  else
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      UNIT_DIR="$HOME/.config/systemd/user"
+      mkdir -p "$UNIT_DIR"
+      cat > "$UNIT_DIR/codex-token-sync.service" <<EOF
+[Unit]
+Description=Sync managed Codex tokens from 5090
+
+[Service]
+Type=oneshot
+ExecStart=$PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet
+EOF
+      cat > "$UNIT_DIR/codex-token-sync.timer" <<EOF
+[Unit]
+Description=Periodic Codex token sync
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now codex-token-sync.timer
+      echo "Installed systemd user timer: codex-token-sync.timer (every 15min)"
+    elif command -v crontab >/dev/null 2>&1; then
+      LINE="*/15 * * * * $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet >> $STATE_DIR/cron.log 2>&1 # codex-token-sync"
+      TMP=$(mktemp)
+      (crontab -l 2>/dev/null | grep -v '# codex-token-sync' || true) > "$TMP"
+      echo "$LINE" >> "$TMP"
+      crontab "$TMP"
+      rm -f "$TMP"
+      echo "Installed crontab entry (every 15min)"
+    else
+      echo "Warning: no systemd --user or crontab found; relying on pre-exec hook only" >&2
+    fi
+  fi
+fi
+
+echo
+echo "Check remote broker access with:"
+echo "  ssh $SSH_TARGET 'python3 ~/.local/bin/codex-token-broker.py --status'"
+echo "Show local sync status with:"
+echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"

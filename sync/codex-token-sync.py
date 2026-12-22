@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Sync Codex auth.json tokens for managed accounts from the canonical 5090 host.
+
+On local machines (74 / mac), scan Codex auth files. For each auth.json whose
+id_token email is one of the managed accounts, if its access token is within
+SYNC_GATE_SECONDS of expiry (or already expired), ask the broker on 5090 for
+fresh tokens over SSH, then atomically update the local auth.json.
+
+By default the local refresh_token is emptied so that only the canonical host
+can consume/rotate the refresh token. The token stays valid for normal Codex
+use; the timer keeps it fresh before expiry.
+"""
+import argparse
+import base64
+import datetime
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+DEFAULT_EMAILS = "suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com"
+DEFAULT_SSH_TARGET = "5090"
+DEFAULT_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=10"
+DEFAULT_BROKER_CMD = "python3 $HOME/.local/bin/codex-token-broker.py"
+DEFAULT_SYNC_GATE_SECONDS = 3 * 24 * 3600
+
+
+def load_config():
+    config = {
+        "SSH_TARGET": os.environ.get("CODEX_TOKEN_SYNC_SSH_TARGET", DEFAULT_SSH_TARGET),
+        "SSH_OPTIONS": os.environ.get("CODEX_TOKEN_SYNC_SSH_OPTIONS", DEFAULT_SSH_OPTIONS),
+        "BROKER_CMD": os.environ.get("CODEX_TOKEN_SYNC_BROKER_CMD", DEFAULT_BROKER_CMD),
+        "TARGET_EMAILS": os.environ.get("CODEX_TOKEN_SYNC_EMAILS", DEFAULT_EMAILS),
+        "SYNC_GATE_SECONDS": os.environ.get(
+            "CODEX_TOKEN_SYNC_GATE_SECONDS", str(DEFAULT_SYNC_GATE_SECONDS)),
+        "STRIP_REFRESH_TOKEN": os.environ.get("CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN", "1"),
+        "EXTRA_AUTH_GLOBS": os.environ.get("CODEX_TOKEN_SYNC_EXTRA_GLOBS", ""),
+    }
+    config_dir = os.path.dirname(os.path.abspath(__file__))
+    config_path = os.path.join(config_dir, "config")
+    if os.path.isfile(config_path):
+        with open(config_path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+                if key in config and os.environ.get("CODEX_TOKEN_SYNC_" + key) is None:
+                    config[key] = value
+    config["emails"] = {e.strip().lower() for e in config["TARGET_EMAILS"].split(",") if e.strip()}
+    config["sync_gate"] = int(float(config["SYNC_GATE_SECONDS"]))
+    config["strip_refresh"] = config["STRIP_REFRESH_TOKEN"].strip() not in ("0", "false", "False", "no")
+    return config
+
+
+def decode_jwt(token):
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        return json.loads(base64.urlsafe_b64decode(part.encode()))
+    except Exception:
+        return {}
+
+
+def token_email(tokens, fallback=None):
+    claims = decode_jwt(tokens.get("id_token", ""))
+    return (claims.get("email") or fallback or "").lower()
+
+
+def token_exp(token):
+    claims = decode_jwt(token or "")
+    exp = claims.get("exp")
+    return float(exp) if isinstance(exp, (int, float)) else 0.0
+
+
+def iso_from_epoch(ts):
+    if not ts:
+        return None
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def write_json_atomic(path, data, mode=0o600):
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def discover_auth_paths(config):
+    paths = []
+    home = os.path.expanduser("~")
+    candidates = [os.path.join(home, ".codex", "auth.json")]
+    roots = []
+    if os.environ.get("ORCA_USER_DATA_PATH"):
+        roots.append(os.environ["ORCA_USER_DATA_PATH"])
+    if sys.platform == "darwin":
+        roots.append(os.path.join(home, "Library", "Application Support", "orca"))
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    roots.extend([os.path.join(xdg, "orca"), os.path.join(home, ".orca")])
+    for root in roots:
+        if not root:
+            continue
+        candidates.extend(sorted(glob.glob(os.path.join(root, "codex-accounts", "*", "home", "auth.json"))))
+    for pattern in config["EXTRA_AUTH_GLOBS"].split(":"):
+        pattern = pattern.strip()
+        if pattern:
+            candidates.extend(sorted(glob.glob(os.path.expanduser(pattern))))
+    seen = set()
+    for path in candidates:
+        real = os.path.realpath(path)
+        if real in seen or not os.path.isfile(path):
+            continue
+        seen.add(real)
+        paths.append(path)
+    return paths
+
+
+def ask_broker(config, email, force=False):
+    remote = config["BROKER_CMD"] + " --email " + shlex.quote(email)
+    if force:
+        remote += " --force"
+    cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [config["SSH_TARGET"], remote]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=50)
+    stdout = proc.stdout.strip()
+    if not stdout:
+        raise RuntimeError(f"broker returned no output (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+    try:
+        payload = json.loads(stdout.splitlines()[-1])
+    except Exception:
+        raise RuntimeError(f"invalid broker response: {stdout[:200]}")
+    if not payload.get("ok"):
+        raise RuntimeError(payload.get("error") or "broker error")
+    return payload
+
+
+def log(config, message):
+    try:
+        log_dir = os.path.expanduser("~/.local/state/codex-token-sync")
+        os.makedirs(log_dir, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(os.path.join(log_dir, "sync.log"), "a") as fh:
+            fh.write(f"{stamp} {message}\n")
+    except Exception:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true", help="Sync once and exit (default)")
+    parser.add_argument("--force", action="store_true", help="Request refresh even if not near expiry")
+    parser.add_argument("--status", action="store_true", help="Show discovered auth files without syncing")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+    config = load_config()
+    paths = discover_auth_paths(config)
+    now = time.time()
+    exit_code = 0
+    actions = 0
+
+    for path in paths:
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            if not args.quiet:
+                print(f"{path}: read error: {exc}", file=sys.stderr)
+            continue
+        tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+        email = token_email(tokens, data.get("email"))
+        if email not in config["emails"]:
+            if args.status:
+                print(f"{path}: email={email or '<unknown>'} skipped (not managed)")
+            continue
+        exp = token_exp(tokens.get("access_token", ""))
+        remaining = int(exp - now) if exp else -1
+        if args.status:
+            print(f"{path}: email={email} remaining={remaining}s exp={iso_from_epoch(exp)} "
+                  f"refresh_stripped={not bool(tokens.get('refresh_token'))} "
+                  f"would_sync={'yes' if (args.force or remaining <= config['sync_gate']) else 'no'}")
+            continue
+        if not args.force and remaining > config["sync_gate"]:
+            continue
+        actions += 1
+        try:
+            payload = ask_broker(config, email, force=args.force)
+            new_tokens = payload["tokens"]
+            updated = dict(data)
+            updated_tokens = {
+                "id_token": new_tokens["id_token"],
+                "access_token": new_tokens["access_token"],
+                "refresh_token": "" if config["strip_refresh"] else new_tokens.get("refresh_token", ""),
+                "account_id": new_tokens.get("account_id") or tokens.get("account_id"),
+            }
+            updated["tokens"] = updated_tokens
+            updated["last_refresh"] = payload.get("last_refresh") or data.get("last_refresh")
+            if updated.get("tokens") == data.get("tokens") and updated.get("last_refresh") == data.get("last_refresh"):
+                if not args.quiet:
+                    print(f"{path}: {email} already up to date")
+                continue
+            write_json_atomic(path, updated, 0o600)
+            log(config, f"synced {path} email={email} refreshed_on_broker={payload.get('refreshed')} "
+                        f"remaining_before={remaining}s")
+            if not args.quiet:
+                print(f"{path}: {email} synced (broker_refreshed={payload.get('refreshed')})")
+        except Exception as exc:
+            exit_code = 1
+            log(config, f"ERROR {path} email={email}: {exc}")
+            if not args.quiet:
+                print(f"{path}: {email} sync failed: {exc}", file=sys.stderr)
+    if args.status or args.quiet:
+        return 0 if args.status else exit_code
+    if actions == 0:
+        print("No managed auth.json needs syncing right now.")
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

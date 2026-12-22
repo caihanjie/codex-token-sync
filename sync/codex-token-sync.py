@@ -275,22 +275,6 @@ def format_remaining(seconds):
     return f"{hours}h{minutes}m"
 
 
-def desktop_notify(title, message):
-    try:
-        if sys.platform == "darwin" and shutil.which("osascript"):
-            def esc(text):
-                return text.replace("\\", "\\\\").replace('"', '\\"')
-            script = f'display notification "{esc(message)}" with title "{esc(title)}"'
-            subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
-            return True
-        if shutil.which("notify-send") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            subprocess.run(["notify-send", title, message], capture_output=True, text=True, timeout=10)
-            return True
-    except Exception:
-        pass
-    return False
-
-
 def update_alerts(config, entries, quiet):
     state_dir = os.path.expanduser("~/.local/state/codex-token-sync")
     try:
@@ -340,14 +324,11 @@ def update_alerts(config, entries, quiet):
         changed = prev.get("status") != a["status"]
         last = float(prev.get("last_notified", 0) or 0)
         if changed or (now - last) >= config["alert_cooldown"]:
-            title = "Codex token expired" if a["status"] == "expired" else "Codex token expiring soon"
-            delivered = desktop_notify(title, a["message"])
             notify_state[email] = {
                 "status": a["status"],
                 "last_notified": now,
-                "desktop": delivered,
             }
-            log(config, f"ALERT {a['status']} {email} desktop={delivered}")
+            log(config, f"ALERT {a['status']} {email}")
             if not quiet:
                 print(f"ALERT: {a['message']}", file=sys.stderr)
     for email in list(notify_state.keys()):

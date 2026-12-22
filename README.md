@@ -13,11 +13,10 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090 for o
 
 - Hourly timer (launchd / systemd user timer / cron) runs `codex-token-sync.py --once`. There is no codex pre-exec hook.
 - Every managed account found locally is fetched (latest token from 5090, no refresh is ever automatic).
-- Alerts are raised for managed accounts whose access token is expired or has less than 3 days left (`ALERT_BEFORE_SECONDS`, default 259200):
-  - writes `~/.local/state/codex-token-sync/alert.json` and `alert.txt`;
-  - sends a desktop notification (`osascript` on macOS, `notify-send` on Linux with a display);
+- Reminders are raised for managed accounts whose access token is expired or has less than 3 days left (`ALERT_BEFORE_SECONDS`, default 259200):
+  - writes `~/.local/state/codex-token-sync/alert.json` and `alert.txt` (no OS/desktop notifications);
   - dedupes per account/status for 24h (`ALERT_COOLDOWN_SECONDS`, default 86400);
-  - the `codex` wrapper (`orca-codex-follow`) prints `alert.txt` to stderr on launch;
+  - the `codex` wrapper (`orca-codex-follow`) prints `alert.txt` to stderr whenever it launches codex;
   - `refresh list` marks accounts as `EXPIRING` / `EXPIRED` and marks the current Orca account.
 - The currently enabled Orca account is only used for marking `(CURRENT)`; there is **no fallback to system `~/.codex`**.
 

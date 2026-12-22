@@ -442,8 +442,7 @@ def find_orca_cli():
     home = os.path.expanduser("~")
     candidates.extend([
         os.path.join(home, ".orca", "cli", "bin", "orca"),
-        "/Applications/Orca.app/Contents/Resources/cli/bin/orca",
-        "/Applications/Orca.app/Contents/MacOS/orca",
+        "/Applications/Orca.app/Contents/Resources/bin/orca",
     ])
     which = shutil.which("orca")
     if which:

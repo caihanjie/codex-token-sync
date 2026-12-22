@@ -26,8 +26,10 @@ import time
 DEFAULT_EMAILS = "suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com"
 DEFAULT_SSH_TARGET = "5090"
 DEFAULT_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=10"
-DEFAULT_BROKER_CMD = "python3 $HOME/.local/bin/codex-token-broker.py"
+DEFAULT_BROKER_CMD = ""
 DEFAULT_SYNC_GATE_SECONDS = 3 * 24 * 3600
+EPHEMERAL_MARKER = "codex-token-sync-ephemeral"
+DEFAULT_BROKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-token-broker.py")
 
 
 def load_config():
@@ -35,6 +37,8 @@ def load_config():
         "SSH_TARGET": os.environ.get("CODEX_TOKEN_SYNC_SSH_TARGET", DEFAULT_SSH_TARGET),
         "SSH_OPTIONS": os.environ.get("CODEX_TOKEN_SYNC_SSH_OPTIONS", DEFAULT_SSH_OPTIONS),
         "BROKER_CMD": os.environ.get("CODEX_TOKEN_SYNC_BROKER_CMD", DEFAULT_BROKER_CMD),
+        "BROKER_SCRIPT": os.environ.get("CODEX_TOKEN_SYNC_BROKER_SCRIPT", DEFAULT_BROKER_SCRIPT),
+        "CLEAN_HISTORY": os.environ.get("CODEX_TOKEN_SYNC_CLEAN_HISTORY", "1"),
         "TARGET_EMAILS": os.environ.get("CODEX_TOKEN_SYNC_EMAILS", DEFAULT_EMAILS),
         "SYNC_GATE_SECONDS": os.environ.get(
             "CODEX_TOKEN_SYNC_GATE_SECONDS", str(DEFAULT_SYNC_GATE_SECONDS)),
@@ -57,6 +61,8 @@ def load_config():
     config["emails"] = {e.strip().lower() for e in config["TARGET_EMAILS"].split(",") if e.strip()}
     config["sync_gate"] = int(float(config["SYNC_GATE_SECONDS"]))
     config["strip_refresh"] = config["STRIP_REFRESH_TOKEN"].strip() not in ("0", "false", "False", "no")
+    config["clean_history"] = config["CLEAN_HISTORY"].strip() not in ("0", "false", "False", "no")
+    config["broker_script"] = os.path.expanduser(config["BROKER_SCRIPT"])
     return config
 
 
@@ -144,22 +150,89 @@ def acquire_local_lock():
     return fh
 
 
-def ask_broker(config, email, force=False):
-    remote = config["BROKER_CMD"] + " --email " + shlex.quote(email)
-    if force:
-        remote += " --force"
-    cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [config["SSH_TARGET"], remote]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=50)
-    stdout = proc.stdout.strip()
-    if not stdout:
-        raise RuntimeError(f"broker returned no output (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+def run_ssh(config, remote_cmd, input_text=None, timeout=60):
+    cmd = ["ssh"] + shlex.split(config["SSH_OPTIONS"]) + [config["SSH_TARGET"], remote_cmd]
+    return subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+
+
+CLEANUP_SCRIPT = r"""
+import os, time
+markers = ("codex-token-sync-ephemeral", "codex-token-broker.py", "codex-token-broker")
+home = os.path.expanduser("~")
+for name in (".bash_history", ".zsh_history"):
+    path = os.path.join(home, name)
+    if not os.path.isfile(path):
+        continue
     try:
-        payload = json.loads(stdout.splitlines()[-1])
+        with open(path, "r", errors="replace") as fh:
+            lines = fh.readlines()
+        kept = [ln for ln in lines if not any(m in ln for m in markers)]
+        if len(kept) != len(lines):
+            tmp = path + ".codex-token-sync-clean"
+            with open(tmp, "w") as fh:
+                fh.writelines(kept)
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+            os.replace(tmp, path)
     except Exception:
-        raise RuntimeError(f"invalid broker response: {stdout[:200]}")
-    if not payload.get("ok"):
-        raise RuntimeError(payload.get("error") or "broker error")
-    return payload
+        pass
+cutoff = time.time() - 300
+for directory in (
+    os.path.join(home, ".ai_deck", "accounts", "codex", "accounts"),
+    os.path.join(home, ".codex"),
+):
+    try:
+        for name in os.listdir(directory):
+            if name.startswith(".codex-token-sync-tmp-"):
+                path = os.path.join(directory, name)
+                try:
+                    if os.path.getmtime(path) < cutoff:
+                        os.unlink(path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+"""
+
+
+def cleanup_remote(config):
+    if not config["clean_history"]:
+        return
+    try:
+        run_ssh(config, "python3 -", input_text=CLEANUP_SCRIPT, timeout=20)
+    except Exception:
+        pass
+
+
+def ask_broker(config, email, force=False):
+    try:
+        if config["BROKER_CMD"].strip():
+            remote = config["BROKER_CMD"] + " --email " + shlex.quote(email)
+            if force:
+                remote += " --force"
+            proc = run_ssh(config, remote, timeout=60)
+        else:
+            script_path = config["broker_script"]
+            if not os.path.isfile(script_path):
+                raise RuntimeError(f"broker script not found locally: {script_path}")
+            with open(script_path) as fh:
+                source = fh.read()
+            remote = ("python3 - --ephemeral-marker " + EPHEMERAL_MARKER +
+                      " --email " + shlex.quote(email))
+            if force:
+                remote += " --force"
+            proc = run_ssh(config, remote, input_text=source, timeout=60)
+        stdout = proc.stdout.strip()
+        if not stdout:
+            raise RuntimeError(f"broker returned no output (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+        try:
+            payload = json.loads(stdout.splitlines()[-1])
+        except Exception:
+            raise RuntimeError(f"invalid broker response: {stdout[:200]}")
+        if not payload.get("ok"):
+            raise RuntimeError(payload.get("error") or "broker error")
+        return payload
+    finally:
+        cleanup_remote(config)
 
 
 def log(config, message):

@@ -12,16 +12,7 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090), wit
 Managed emails by default:
 `suixuan1128@gmail.com`, `wenjiawen0707@gmail.com`, `senzai2613@gmail.com`
 
-## Install broker on 5090
-
-```bash
-git clone https://github.com/caihanjie/codex-token-sync.git
-cd codex-token-sync
-./install-broker.sh
-python3 ~/.local/bin/codex-token-broker.py --status
-```
-
-## Install sync on 74 / mac
+## Install on 74 / mac (nothing to install on 5090)
 
 Prereqs: SSH can reach 5090 as `5090` (`ssh 5090 true`) or pass `--ssh-target user@host`.
 
@@ -41,9 +32,10 @@ Verify:
 
 ```bash
 python3 ~/.local/codex-token-sync/codex-token-sync.py --status
-ssh 5090 'python3 ~/.local/bin/codex-token-broker.py --status'
 python3 ~/.local/codex-token-sync/codex-token-sync.py --once
 ```
+
+No broker file is installed on 5090; `~/.local/codex-token-sync/codex-token-broker.py` lives locally and is sent over SSH stdin only when a sync is needed.
 
 ## Options / config
 
@@ -51,7 +43,9 @@ Config lives at `~/.local/codex-token-sync/config`:
 
 - `SSH_TARGET` (default `5090`)
 - `SSH_OPTIONS`
-- `BROKER_CMD` (default `python3 $HOME/.local/bin/codex-token-broker.py`)
+- `BROKER_SCRIPT` (local path to `codex-token-broker.py`, streamed over SSH stdin)
+- `BROKER_CMD` (optional explicit remote command; empty = stream `BROKER_SCRIPT` via stdin)
+- `CLEAN_HISTORY` (default `1`: clean only matching history lines and temp files on the remote host after each fetch)
 - `TARGET_EMAILS` (comma-separated)
 - `SYNC_GATE_SECONDS` (default `259200` = 3 days)
 - `STRIP_REFRESH_TOKEN` (`1`/`0`)

@@ -6,7 +6,7 @@ INSTALL_DIR="${CODEX_TOKEN_SYNC_DIR:-$HOME/.local/codex-token-sync}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-token-sync"
 SSH_TARGET="${CODEX_TOKEN_SYNC_SSH_TARGET:-5090}"
 SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--o BatchMode=yes -o ConnectTimeout=10}"
-BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-python3 \$HOME/.local/bin/codex-token-broker.py}"
+BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-}"
 TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
 SYNC_GATE_SECONDS="${CODEX_TOKEN_SYNC_GATE_SECONDS:-259200}"
 STRIP_REFRESH_TOKEN="${CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN:-1}"
@@ -38,12 +38,15 @@ fi
 
 mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 cp "$SRC_DIR/sync/codex-token-sync.py" "$INSTALL_DIR/codex-token-sync.py"
-chmod +x "$INSTALL_DIR/codex-token-sync.py"
+cp "$SRC_DIR/broker/codex-token-broker.py" "$INSTALL_DIR/codex-token-broker.py"
+chmod +x "$INSTALL_DIR/codex-token-sync.py" "$INSTALL_DIR/codex-token-broker.py"
 
 cat > "$INSTALL_DIR/config" <<EOF
 SSH_TARGET=$SSH_TARGET
 SSH_OPTIONS=$SSH_OPTIONS
 BROKER_CMD=$BROKER_CMD
+BROKER_SCRIPT=$INSTALL_DIR/codex-token-broker.py
+CLEAN_HISTORY=1
 TARGET_EMAILS=$TARGET_EMAILS
 SYNC_GATE_SECONDS=$SYNC_GATE_SECONDS
 STRIP_REFRESH_TOKEN=$STRIP_REFRESH_TOKEN
@@ -144,11 +147,11 @@ EOF
 fi
 
 echo
-echo "Checking remote broker (read-only)..."
-if ssh $SSH_OPTIONS "$SSH_TARGET" 'python3 ~/.local/bin/codex-token-broker.py --status' >/dev/null 2>&1; then
-  echo "Remote broker reachable."
+echo "Checking SSH to $SSH_TARGET (read-only; nothing is installed on the remote host)..."
+if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then
+  echo "SSH reachable. Broker script will be streamed over stdin on demand and nothing is left on $SSH_TARGET."
 else
-  echo "Warning: remote broker check failed. Fix SSH/broker before local tokens near expiry." >&2
+  echo "Warning: SSH check failed. Fix SSH access before local tokens near expiry." >&2
 fi
 echo "Show local sync status with:"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"

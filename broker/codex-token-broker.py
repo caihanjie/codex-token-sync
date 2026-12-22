@@ -73,7 +73,7 @@ def iso_from_epoch(ts):
 
 def write_json_atomic(path, data, mode=0o600):
     directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=".codex-token-sync-tmp-", dir=directory)
     try:
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -224,6 +224,8 @@ def main():
     parser.add_argument("--status", action="store_true", help="List accounts and expiries")
     parser.add_argument("--skew-seconds", type=int,
                         default=int(os.environ.get("CODEX_TOKEN_REFRESH_SKEW", str(DEFAULT_REFRESH_SKEW_SECONDS))))
+    parser.add_argument("--ephemeral-marker", default="codex-token-sync-ephemeral",
+                        help="Marker embedded in the remote command line so it can be cleaned from shell history")
     args = parser.parse_args()
 
     if args.status:

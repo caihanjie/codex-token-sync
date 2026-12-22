@@ -31,5 +31,19 @@ for follow_dir in \
   rm -f "$follow_dir/pre-exec-hook"
 done
 
+rm -f "$HOME/.local/bin/refresh"
+for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+  [ -f "$rc" ] || continue
+  if grep -qF "# >>> codex-token-sync-path >>>" "$rc"; then
+    TMP=$(mktemp)
+    awk -v start="# >>> codex-token-sync-path >>>" -v end="# <<< codex-token-sync-path <<<" '
+      $0 == start { skip=1; next }
+      $0 == end { skip=0; next }
+      skip != 1 { print }
+    ' "$rc" > "$TMP"
+    cat "$TMP" > "$rc"
+    rm -f "$TMP"
+  fi
+done
 rm -rf "$INSTALL_DIR"
 echo "Removed $INSTALL_DIR"

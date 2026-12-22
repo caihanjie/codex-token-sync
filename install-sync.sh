@@ -40,6 +40,14 @@ mkdir -p "$INSTALL_DIR" "$STATE_DIR"
 cp "$SRC_DIR/sync/codex-token-sync.py" "$INSTALL_DIR/codex-token-sync.py"
 cp "$SRC_DIR/broker/codex-token-broker.py" "$INSTALL_DIR/codex-token-broker.py"
 chmod +x "$INSTALL_DIR/codex-token-sync.py" "$INSTALL_DIR/codex-token-broker.py"
+cat > "$INSTALL_DIR/refresh" <<EOF
+#!/usr/bin/env bash
+exec "$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --refresh "\$@"
+EOF
+chmod +x "$INSTALL_DIR/refresh"
+mkdir -p "$HOME/.local/bin"
+ln -sf "$INSTALL_DIR/refresh" "$HOME/.local/bin/refresh"
+echo "Installed command: $HOME/.local/bin/refresh"
 
 cat > "$INSTALL_DIR/config" <<EOF
 SSH_TARGET=$SSH_TARGET
@@ -96,7 +104,7 @@ if [ "$INSTALL_TIMER" -eq 1 ]; then
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>900</integer>
+  <key>StartInterval</key><integer>86400</integer>
   <key>StandardOutPath</key><string>$(xml_escape "$STATE_DIR/launchd.out.log")</string>
   <key>StandardErrorPath</key><string>$(xml_escape "$STATE_DIR/launchd.err.log")</string>
 </dict>
@@ -104,7 +112,7 @@ if [ "$INSTALL_TIMER" -eq 1 ]; then
 EOF
     launchctl bootout "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
-    echo "Installed launchd agent: $PLIST (every 900s)"
+    echo "Installed launchd agent: $PLIST (daily)"
   else
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       UNIT_DIR="$HOME/.config/systemd/user"
@@ -122,8 +130,7 @@ EOF
 Description=Periodic Codex token sync
 
 [Timer]
-OnBootSec=2min
-OnUnitActiveSec=15min
+OnCalendar=daily
 Persistent=true
 
 [Install]
@@ -131,15 +138,15 @@ WantedBy=timers.target
 EOF
       systemctl --user daemon-reload
       systemctl --user enable --now codex-token-sync.timer
-      echo "Installed systemd user timer: codex-token-sync.timer (every 15min)"
+      echo "Installed systemd user timer: codex-token-sync.timer (daily)"
     elif command -v crontab >/dev/null 2>&1; then
-      LINE="*/15 * * * * $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet >> $STATE_DIR/cron.log 2>&1 # codex-token-sync"
+      LINE="0 4 * * * $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet >> $STATE_DIR/cron.log 2>&1 # codex-token-sync"
       TMP=$(mktemp)
       (crontab -l 2>/dev/null | grep -v '# codex-token-sync' || true) > "$TMP"
       echo "$LINE" >> "$TMP"
       crontab "$TMP"
       rm -f "$TMP"
-      echo "Installed crontab entry (every 15min)"
+      echo "Installed crontab entry (daily 04:00)"
     else
       echo "Warning: no systemd --user or crontab found; relying on pre-exec hook only" >&2
     fi
@@ -149,6 +156,27 @@ fi
 "$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --sanitize-only --quiet >/dev/null 2>&1 || true
 echo "Local refresh_token values for managed accounts (if any) were emptied without contacting $SSH_TARGET."
 
+ensure_local_bin_in_path() {
+  local rc candidate existing
+  for candidate in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+    if [ -f "$candidate" ] && grep -q '\.local/bin' "$candidate" 2>/dev/null; then
+      existing=1
+      break
+    fi
+  done
+  [ "${existing:-0}" = "1" ] && return 0
+  case "$(basename "${SHELL:-bash}")" in
+    zsh) rc="$HOME/.zshrc" ;;
+    *) rc="$HOME/.bashrc"; if [ "$(uname -s)" = "Darwin" ] && [ -f "$HOME/.bash_profile" ]; then rc="$HOME/.bash_profile"; fi ;;
+  esac
+  [ -e "$rc" ] || touch "$rc"
+  if ! grep -qF "# >>> codex-token-sync-path >>>" "$rc" 2>/dev/null; then
+    printf '\n# >>> codex-token-sync-path >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< codex-token-sync-path <<<\n' >> "$rc"
+    echo "Added ~/.local/bin to PATH in $rc"
+  fi
+}
+ensure_local_bin_in_path
+
 echo
 echo "Checking SSH to $SSH_TARGET (read-only; nothing is installed on the remote host)..."
 if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then
@@ -156,5 +184,8 @@ if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then
 else
   echo "Warning: SSH check failed. Fix SSH access before local tokens near expiry." >&2
 fi
-echo "Show local sync status with:"
+echo "Commands:"
+echo "  refresh             # refresh the currently enabled Orca account on 5090"
+echo "  refresh <email>     # refresh a specific managed account on 5090"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"
+echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet   # fetch-only sync (daily timer)"

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Sync Codex auth.json tokens for managed accounts from the canonical 5090 host.
+"""Fetch Codex tokens for managed accounts from the canonical host (5090).
 
-On local machines (74 / mac), scan Codex auth files. For each auth.json whose
-id_token email is one of the managed accounts, if its access token is within
-SYNC_GATE_SECONDS of expiry (or already expired), ask the broker on 5090 for
-fresh tokens over SSH, then atomically update the local auth.json.
+Default behavior (daily timer + pre-exec hook):
+- Fetch-only: never refreshes/rotates tokens on 5090.
+- Scans Orca managed codex-accounts/*/home/auth.json and ~/.codex/auth.json.
+- Only accounts whose id_token email is in TARGET_EMAILS are touched.
+- When a local access token has <= SYNC_GATE_SECONDS left, streams the broker
+  script over `ssh -T <target> python3 -` (fetch-only), writes the latest
+  tokens locally atomically, and empties local refresh_token.
 
-By default the local refresh_token is emptied so that only the canonical host
-can consume/rotate the refresh token. The token stays valid for normal Codex
-use; the timer keeps it fresh before expiry.
+Explicit refresh command (`refresh [email]` / `--refresh [email]`):
+- Refreshes only the specified account, or the currently active/enabled account
+  if none is given, on the canonical host.
+- Other managed accounts only fetch their latest tokens (no refresh).
+- Automatic cleanup removes specific command-history lines and temp files on
+  the remote host; all SSH calls use -T and HISTFILE=/dev/null.
 """
 import argparse
 import base64
@@ -18,6 +24,7 @@ import glob
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +51,7 @@ def load_config():
             "CODEX_TOKEN_SYNC_GATE_SECONDS", str(DEFAULT_SYNC_GATE_SECONDS)),
         "STRIP_REFRESH_TOKEN": os.environ.get("CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN", "1"),
         "EXTRA_AUTH_GLOBS": os.environ.get("CODEX_TOKEN_SYNC_EXTRA_GLOBS", ""),
+        "REFRESH_ACCOUNT": os.environ.get("CODEX_TOKEN_SYNC_REFRESH_ACCOUNT", ""),
     }
     config_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(config_dir, "config")
@@ -63,6 +71,7 @@ def load_config():
     config["strip_refresh"] = config["STRIP_REFRESH_TOKEN"].strip() not in ("0", "false", "False", "no")
     config["clean_history"] = config["CLEAN_HISTORY"].strip() not in ("0", "false", "False", "no")
     config["broker_script"] = os.path.expanduser(config["BROKER_SCRIPT"])
+    config["refresh_account"] = config["REFRESH_ACCOUNT"].strip().lower()
     return config
 
 
@@ -94,7 +103,7 @@ def iso_from_epoch(ts):
 
 def write_json_atomic(path, data, mode=0o600):
     directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=".codex-token-sync-tmp-", dir=directory)
     try:
         with os.fdopen(fd, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -207,12 +216,12 @@ def cleanup_remote(config):
         pass
 
 
-def ask_broker(config, email, force=False):
+def ask_broker(config, email, refresh=False):
     try:
         if config["BROKER_CMD"].strip():
             remote = "HISTFILE=/dev/null " + config["BROKER_CMD"] + " --email " + shlex.quote(email)
-            if force:
-                remote += " --force"
+            if refresh:
+                remote += " --refresh"
             proc = run_ssh(config, remote, timeout=60)
         else:
             script_path = config["broker_script"]
@@ -222,8 +231,8 @@ def ask_broker(config, email, force=False):
                 source = fh.read()
             remote = ("HISTFILE=/dev/null python3 - --ephemeral-marker " + EPHEMERAL_MARKER +
                       " --email " + shlex.quote(email))
-            if force:
-                remote += " --force"
+            if refresh:
+                remote += " --refresh"
             proc = run_ssh(config, remote, input_text=source, timeout=60)
         stdout = proc.stdout.strip()
         if not stdout:
@@ -250,105 +259,241 @@ def log(config, message):
         pass
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true", help="Sync once and exit (default)")
-    parser.add_argument("--force", action="store_true", help="Request refresh even if not near expiry")
-    parser.add_argument("--status", action="store_true", help="Show discovered auth files without syncing")
-    parser.add_argument("--sanitize-only", action="store_true",
-                        help="Only empty refresh_token in matching local auth files; never contacts the remote host")
-    parser.add_argument("--quiet", action="store_true")
-    args = parser.parse_args()
-    config = load_config()
-    discovered = discover_auth_paths(config)
-    now = time.time()
-    exit_code = 0
-    actions = 0
-    lock_handle = None
-    if not args.status:
-        lock_handle = acquire_local_lock()
-        if lock_handle is None:
-            return 0
-
+def load_entries(config, discovered, now):
+    entries = []
     for path, source_label in discovered:
         try:
             with open(path) as fh:
                 data = json.load(fh)
-        except Exception as exc:
-            if not args.quiet:
-                print(f"{path}: read error: {exc}", file=sys.stderr)
+        except Exception:
             continue
         tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
         email = token_email(tokens, data.get("email"))
-        if email not in config["emails"]:
-            if args.status:
-                print(f"{path}: source={source_label} email={email or '<unknown>'} skipped (not managed)")
-            continue
         exp = token_exp(tokens.get("access_token", ""))
-        remaining = int(exp - now) if exp else -1
-        if args.status:
-            print(f"{path}: source={source_label} email={email} remaining={remaining}s exp={iso_from_epoch(exp)} "
-                  f"refresh_stripped={not bool(tokens.get('refresh_token'))} "
-                  f"would_sync={'yes' if (args.force or remaining <= config['sync_gate']) else 'no'}")
-            continue
-        if config["strip_refresh"] and tokens.get("refresh_token"):
-            stripped = dict(data)
-            stripped_tokens = dict(tokens)
-            stripped_tokens["refresh_token"] = ""
-            stripped["tokens"] = stripped_tokens
-            write_json_atomic(path, stripped, 0o600)
-            log(config, f"stripped local refresh_token {path} email={email}")
-            if not args.quiet:
-                print(f"{path}: {email} local refresh_token emptied")
-            data = stripped
-            tokens = stripped_tokens
-            if args.sanitize_only:
-                continue
-        elif args.sanitize_only:
-            continue
-        if not args.force and remaining > config["sync_gate"]:
-            continue
-        actions += 1
+        entries.append({
+            "path": path,
+            "source": source_label,
+            "data": data,
+            "tokens": tokens,
+            "email": email,
+            "exp": exp,
+            "remaining": int(exp - now) if exp else -1,
+        })
+    return entries
+
+
+def sanitize_entry(config, entry, quiet):
+    if not config["strip_refresh"]:
+        return
+    if not entry["tokens"].get("refresh_token"):
+        return
+    stripped = dict(entry["data"])
+    stripped_tokens = dict(entry["tokens"])
+    stripped_tokens["refresh_token"] = ""
+    stripped["tokens"] = stripped_tokens
+    write_json_atomic(entry["path"], stripped, 0o600)
+    log(config, f"stripped local refresh_token {entry['path']} email={entry['email']}")
+    if not quiet:
+        print(f"{entry['path']}: {entry['email']} local refresh_token emptied")
+    entry["data"] = stripped
+    entry["tokens"] = stripped_tokens
+
+
+def apply_payload(config, entry, payload):
+    tokens = entry["tokens"]
+    email = entry["email"]
+    if (payload.get("email") or "").lower() != email:
+        raise RuntimeError(f"broker returned email mismatch: {payload.get('email')}")
+    new_tokens = payload["tokens"]
+    new_email = token_email(new_tokens)
+    if new_email and new_email != email:
+        raise RuntimeError(f"returned token email mismatch: {new_email}")
+    existing_account_id = tokens.get("account_id")
+    new_account_id = new_tokens.get("account_id")
+    if existing_account_id and new_account_id and existing_account_id != new_account_id:
+        raise RuntimeError("returned token account_id mismatch")
+    updated = dict(entry["data"])
+    updated_tokens = {
+        "id_token": new_tokens["id_token"],
+        "access_token": new_tokens["access_token"],
+        "refresh_token": "" if config["strip_refresh"] else new_tokens.get("refresh_token", ""),
+        "account_id": new_account_id or existing_account_id,
+    }
+    updated["tokens"] = updated_tokens
+    updated["last_refresh"] = payload.get("last_refresh") or entry["data"].get("last_refresh")
+    if updated.get("tokens") == entry["data"].get("tokens") and updated.get("last_refresh") == entry["data"].get("last_refresh"):
+        return False
+    write_json_atomic(entry["path"], updated, 0o600)
+    entry["data"] = updated
+    entry["tokens"] = updated_tokens
+    return True
+
+
+def find_orca_cli():
+    candidates = []
+    if os.environ.get("ORCA_CLI_BIN"):
+        candidates.append(os.environ["ORCA_CLI_BIN"])
+    home = os.path.expanduser("~")
+    candidates.extend([
+        os.path.join(home, ".orca", "cli", "bin", "orca"),
+        "/Applications/Orca.app/Contents/Resources/cli/bin/orca",
+        "/Applications/Orca.app/Contents/MacOS/orca",
+    ])
+    which = shutil.which("orca")
+    if which:
+        candidates.append(which)
+    for c in candidates:
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def detect_active_email(config, entries):
+    if config["refresh_account"]:
+        return config["refresh_account"]
+    cli = find_orca_cli()
+    if cli:
         try:
-            payload = ask_broker(config, email, force=args.force)
-            if (payload.get("email") or "").lower() != email:
-                raise RuntimeError(f"broker returned email mismatch: {payload.get('email')}")
-            new_tokens = payload["tokens"]
-            new_email = token_email(new_tokens)
-            if new_email and new_email != email:
-                raise RuntimeError(f"returned token email mismatch: {new_email}")
-            existing_account_id = tokens.get("account_id")
-            new_account_id = new_tokens.get("account_id")
-            if existing_account_id and new_account_id and existing_account_id != new_account_id:
-                raise RuntimeError("returned token account_id mismatch")
-            updated = dict(data)
-            updated_tokens = {
-                "id_token": new_tokens["id_token"],
-                "access_token": new_tokens["access_token"],
-                "refresh_token": "" if config["strip_refresh"] else new_tokens.get("refresh_token", ""),
-                "account_id": new_tokens.get("account_id") or tokens.get("account_id"),
-            }
-            updated["tokens"] = updated_tokens
-            updated["last_refresh"] = payload.get("last_refresh") or data.get("last_refresh")
-            if updated.get("tokens") == data.get("tokens") and updated.get("last_refresh") == data.get("last_refresh"):
-                if not args.quiet:
-                    print(f"{path}: {email} already up to date")
-                continue
-            write_json_atomic(path, updated, 0o600)
-            log(config, f"synced {path} email={email} refreshed_on_broker={payload.get('refreshed')} "
-                        f"remaining_before={remaining}s")
-            if not args.quiet:
-                print(f"{path}: {email} synced (broker_refreshed={payload.get('refreshed')})")
-        except Exception as exc:
-            exit_code = 1
-            log(config, f"ERROR {path} email={email}: {exc}")
-            if not args.quiet:
-                print(f"{path}: {email} sync failed: {exc}", file=sys.stderr)
+            proc = subprocess.run([cli, "account", "list", "--json"],
+                                  capture_output=True, text=True, timeout=8)
+            data = json.loads(proc.stdout) if proc.stdout.strip() else {}
+            codex = data.get("result", {}).get("codex", {}) or data.get("codex", {}) or {}
+            active_id = codex.get("activeAccountId")
+            if active_id:
+                for account in codex.get("accounts", []):
+                    if account.get("id") == active_id:
+                        email = (account.get("email") or "").lower()
+                        if email:
+                            return email
+            else:
+                for entry in entries:
+                    if entry["source"] == "system" and entry["email"]:
+                        return entry["email"]
+        except Exception:
+            pass
+    for entry in entries:
+        if entry["source"] == "system" and entry["email"]:
+            return entry["email"]
+    return ""
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true", help="Fetch-only sync once (default)")
+    parser.add_argument("--fetch-all", action="store_true", help="Fetch-only sync bypassing the 3-day gate")
+    parser.add_argument("--refresh", nargs="?", const="__active__", default=None, metavar="EMAIL",
+                        help="Refresh the specified account, or the currently active/enabled account")
+    parser.add_argument("--status", action="store_true", help="Show discovered auth files without contacting remote")
+    parser.add_argument("--sanitize-only", action="store_true",
+                        help="Only empty refresh_token in matching local auth files; never contacts the remote host")
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args()
+
+    config = load_config()
+    discovered = discover_auth_paths(config)
+    now = time.time()
+    entries = load_entries(config, discovered, now)
+
     if args.status:
+        for e in entries:
+            if e["email"] not in config["emails"]:
+                print(f"{e['path']}: source={e['source']} email={e['email'] or '<unknown>'} skipped (not managed)")
+                continue
+            print(f"{e['path']}: source={e['source']} email={e['email']} remaining={e['remaining']}s "
+                  f"exp={iso_from_epoch(e['exp'])} refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
+                  f"would_fetch={'yes' if (args.fetch_all or e['remaining'] <= config['sync_gate']) else 'no'}")
         return 0
-    if not args.quiet and actions == 0:
-        print("No managed auth.json needs syncing right now.")
-    return exit_code
+
+    lock_handle = acquire_local_lock()
+    if lock_handle is None:
+        return 0
+
+    exit_code = 0
+    try:
+        for e in entries:
+            if e["email"] in config["emails"]:
+                sanitize_entry(config, e, args.quiet)
+
+        if args.sanitize_only:
+            return 0
+
+        managed = [e for e in entries if e["email"] in config["emails"]]
+        by_email = {}
+        for e in managed:
+            by_email.setdefault(e["email"], []).append(e)
+
+        if args.refresh is not None:
+            target = args.refresh
+            if target == "__active__":
+                target = detect_active_email(config, entries)
+            target = (target or "").lower()
+            emails_to_call = set(by_email.keys())
+            if target:
+                emails_to_call.add(target)
+            if not target:
+                if not args.quiet:
+                    print("Could not determine the currently enabled account; use: refresh <email>", file=sys.stderr)
+                exit_code = 1
+            elif target not in config["emails"]:
+                if not args.quiet:
+                    print(f"Currently enabled account {target} is not managed; skipping refresh of it.", file=sys.stderr)
+                exit_code = 1
+            for email in sorted(emails_to_call):
+                do_refresh = (email == target and target in config["emails"])
+                if email not in config["emails"]:
+                    continue
+                action = "refreshed" if do_refresh else "fetched"
+                try:
+                    payload = ask_broker(config, email, refresh=do_refresh)
+                    changed_any = False
+                    for e in by_email.get(email, []):
+                        if apply_payload(config, e, payload):
+                            changed_any = True
+                    log(config, f"{action} {email} broker_refreshed={payload.get('refreshed')} local_changed={changed_any}")
+                    if not args.quiet:
+                        exp = iso_from_epoch(payload.get("access_exp_epoch"))
+                        extra = "" if by_email.get(email) else " (no local auth.json for this account)"
+                        print(f"{email}: {action} on 5090, access_exp={exp}{extra}")
+                        if payload.get("access_exp_epoch") and payload["access_exp_epoch"] <= time.time():
+                            print(f"Warning: {email} is still expired; run: refresh {email}", file=sys.stderr)
+                except Exception as exc:
+                    exit_code = 1
+                    log(config, f"ERROR {action} {email}: {exc}")
+                    if not args.quiet:
+                        print(f"{email}: request failed: {exc}", file=sys.stderr)
+            return exit_code
+
+        # Default fetch-only sync, gated by remaining access token lifetime.
+        emails_to_call = set()
+        for e in managed:
+            if args.fetch_all or e["remaining"] <= config["sync_gate"]:
+                emails_to_call.add(e["email"])
+        for email in sorted(emails_to_call):
+            try:
+                payload = ask_broker(config, email, refresh=False)
+                changed_any = False
+                for e in by_email.get(email, []):
+                    if apply_payload(config, e, payload):
+                        changed_any = True
+                log(config, f"fetched {email} local_changed={changed_any}")
+                if not args.quiet:
+                    exp = iso_from_epoch(payload.get("access_exp_epoch"))
+                    print(f"{email}: fetched latest token from 5090, access_exp={exp}")
+                    if payload.get("access_exp_epoch") and payload["access_exp_epoch"] <= time.time():
+                        print(f"Warning: {email} token is expired; run: refresh {email}", file=sys.stderr)
+            except Exception as exc:
+                exit_code = 1
+                log(config, f"ERROR fetch {email}: {exc}")
+                if not args.quiet:
+                    print(f"{email}: fetch failed: {exc}", file=sys.stderr)
+        if not args.quiet and not emails_to_call:
+            print("No managed auth.json needs fetching right now.")
+        return exit_code
+    finally:
+        try:
+            lock_handle.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

@@ -220,7 +220,8 @@ def update_auth_json(tokens, refresh_time):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--email", help="Account email to fetch/refresh")
-    parser.add_argument("--force", action="store_true", help="Refresh even if not near expiry")
+    parser.add_argument("--refresh", "--force", dest="refresh", action="store_true",
+                        help="Explicitly refresh this account using the stored refresh_token")
     parser.add_argument("--status", action="store_true", help="List accounts and expiries")
     parser.add_argument("--skew-seconds", type=int,
                         default=int(os.environ.get("CODEX_TOKEN_REFRESH_SKEW", str(DEFAULT_REFRESH_SKEW_SECONDS))))
@@ -305,7 +306,7 @@ def main():
             remaining = exp - time.time() if exp else -1
             refreshed = False
             refresh_time = None
-            if args.force or remaining <= args.skew_seconds:
+            if args.refresh:
                 refresh_token = tokens.get("refresh_token") or ""
                 if not refresh_token:
                     print(json.dumps({"ok": False, "error": "refresh_token missing on canonical host"}))
@@ -345,6 +346,7 @@ def main():
                 "email": email,
                 "account_id": tokens.get("account_id"),
                 "refreshed": refreshed,
+                "needs_refresh": token_exp(tokens.get("access_token", "")) <= time.time(),
                 "last_refresh": refresh_time,
                 "access_exp_epoch": token_exp(tokens.get("access_token", "")),
                 "tokens": {

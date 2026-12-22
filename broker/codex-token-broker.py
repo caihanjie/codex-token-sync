@@ -25,6 +25,9 @@ import urllib.request
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 TOKEN_ENDPOINT = "https://auth.openai.com/oauth/token"
 DEFAULT_EMAILS = "suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com"
+# Refresh slightly before the local sync gate (3 days) so a sync request from a
+# client always triggers a rotation on the canonical host.
+DEFAULT_REFRESH_SKEW_SECONDS = 3 * 24 * 3600 + 3600
 
 
 def target_emails():
@@ -220,14 +223,14 @@ def main():
     parser.add_argument("--force", action="store_true", help="Refresh even if not near expiry")
     parser.add_argument("--status", action="store_true", help="List accounts and expiries")
     parser.add_argument("--skew-seconds", type=int,
-                        default=int(os.environ.get("CODEX_TOKEN_REFRESH_SKEW", str(3 * 24 * 3600))))
+                        default=int(os.environ.get("CODEX_TOKEN_REFRESH_SKEW", str(DEFAULT_REFRESH_SKEW_SECONDS))))
     args = parser.parse_args()
 
     if args.status:
         emails = target_emails()
         out = []
         root = os.path.expanduser("~/.ai_deck/accounts/codex/accounts")
-        for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        for name in (sorted(os.listdir(root)) if os.path.isdir(root) else []):
             if not name.endswith(".json"):
                 continue
             try:
@@ -310,6 +313,11 @@ def main():
                         refresh_token, tokens.get("id_token"))
                 except Exception as exc:
                     print(json.dumps({"ok": False, "error": str(exc)}))
+                    return 1
+                new_claims = decode_jwt(id_token)
+                new_email = (new_claims.get("email") or "").lower()
+                if new_email and new_email != email:
+                    print(json.dumps({"ok": False, "error": f"refreshed token email mismatch: {new_email}"}))
                     return 1
                 new_tokens = {
                     "id_token": id_token,

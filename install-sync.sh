@@ -10,6 +10,7 @@ BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-python3 \$HOME/.local/bin/codex-token
 TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
 SYNC_GATE_SECONDS="${CODEX_TOKEN_SYNC_GATE_SECONDS:-259200}"
 STRIP_REFRESH_TOKEN="${CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN:-1}"
+EXTRA_GLOBS="${CODEX_TOKEN_SYNC_EXTRA_GLOBS:-}"
 INSTALL_TIMER=1
 INSTALL_HOOK=1
 
@@ -20,6 +21,7 @@ while [ "$#" -gt 0 ]; do
     --broker-cmd) shift; BROKER_CMD="$1" ;;
     --emails) shift; TARGET_EMAILS="$1" ;;
     --gate-seconds) shift; SYNC_GATE_SECONDS="$1" ;;
+    --extra-globs) shift; EXTRA_GLOBS="$1" ;;
     --keep-refresh-token) STRIP_REFRESH_TOKEN=0 ;;
     --no-timer) INSTALL_TIMER=0 ;;
     --no-hook) INSTALL_HOOK=0 ;;
@@ -45,6 +47,7 @@ BROKER_CMD=$BROKER_CMD
 TARGET_EMAILS=$TARGET_EMAILS
 SYNC_GATE_SECONDS=$SYNC_GATE_SECONDS
 STRIP_REFRESH_TOKEN=$STRIP_REFRESH_TOKEN
+EXTRA_AUTH_GLOBS=$EXTRA_GLOBS
 EOF
 
 echo "Installed: $INSTALL_DIR/codex-token-sync.py"
@@ -69,6 +72,7 @@ fi
 
 if [ "$INSTALL_TIMER" -eq 1 ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
+    xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
     PLIST="$HOME/Library/LaunchAgents/com.caihanjie.codex-token-sync.plist"
     mkdir -p "$(dirname "$PLIST")"
     cat > "$PLIST" <<EOF
@@ -79,15 +83,19 @@ if [ "$INSTALL_TIMER" -eq 1 ]; then
   <key>Label</key><string>com.caihanjie.codex-token-sync</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$PYTHON</string>
-    <string>$INSTALL_DIR/codex-token-sync.py</string>
+    <string>$(xml_escape "$PYTHON")</string>
+    <string>$(xml_escape "$INSTALL_DIR/codex-token-sync.py")</string>
     <string>--once</string>
     <string>--quiet</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>900</integer>
-  <key>StandardOutPath</key><string>$STATE_DIR/launchd.out.log</string>
-  <key>StandardErrorPath</key><string>$STATE_DIR/launchd.err.log</string>
+  <key>StandardOutPath</key><string>$(xml_escape "$STATE_DIR/launchd.out.log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "$STATE_DIR/launchd.err.log")</string>
 </dict>
 </plist>
 EOF
@@ -136,7 +144,11 @@ EOF
 fi
 
 echo
-echo "Check remote broker access with:"
-echo "  ssh $SSH_TARGET 'python3 ~/.local/bin/codex-token-broker.py --status'"
+echo "Checking remote broker (read-only)..."
+if ssh $SSH_OPTIONS "$SSH_TARGET" 'python3 ~/.local/bin/codex-token-broker.py --status' >/dev/null 2>&1; then
+  echo "Remote broker reachable."
+else
+  echo "Warning: remote broker check failed. Fix SSH/broker before local tokens near expiry." >&2
+fi
 echo "Show local sync status with:"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"

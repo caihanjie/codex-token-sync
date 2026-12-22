@@ -13,6 +13,7 @@ use; the timer keeps it fresh before expiry.
 import argparse
 import base64
 import datetime
+import fcntl
 import glob
 import json
 import os
@@ -131,6 +132,18 @@ def discover_auth_paths(config):
     return paths
 
 
+def acquire_local_lock():
+    lock_dir = os.path.expanduser("~/.local/state/codex-token-sync")
+    os.makedirs(lock_dir, exist_ok=True)
+    fh = open(os.path.join(lock_dir, "sync.lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
 def ask_broker(config, email, force=False):
     remote = config["BROKER_CMD"] + " --email " + shlex.quote(email)
     if force:
@@ -172,6 +185,11 @@ def main():
     now = time.time()
     exit_code = 0
     actions = 0
+    lock_handle = None
+    if not args.status:
+        lock_handle = acquire_local_lock()
+        if lock_handle is None:
+            return 0
 
     for path in paths:
         try:
@@ -199,7 +217,16 @@ def main():
         actions += 1
         try:
             payload = ask_broker(config, email, force=args.force)
+            if (payload.get("email") or "").lower() != email:
+                raise RuntimeError(f"broker returned email mismatch: {payload.get('email')}")
             new_tokens = payload["tokens"]
+            new_email = token_email(new_tokens)
+            if new_email and new_email != email:
+                raise RuntimeError(f"returned token email mismatch: {new_email}")
+            existing_account_id = tokens.get("account_id")
+            new_account_id = new_tokens.get("account_id")
+            if existing_account_id and new_account_id and existing_account_id != new_account_id:
+                raise RuntimeError("returned token account_id mismatch")
             updated = dict(data)
             updated_tokens = {
                 "id_token": new_tokens["id_token"],
@@ -223,9 +250,9 @@ def main():
             log(config, f"ERROR {path} email={email}: {exc}")
             if not args.quiet:
                 print(f"{path}: {email} sync failed: {exc}", file=sys.stderr)
-    if args.status or args.quiet:
-        return 0 if args.status else exit_code
-    if actions == 0:
+    if args.status:
+        return 0
+    if not args.quiet and actions == 0:
         print("No managed auth.json needs syncing right now.")
     return exit_code
 

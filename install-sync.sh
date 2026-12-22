@@ -8,7 +8,7 @@ SSH_TARGET="${CODEX_TOKEN_SYNC_SSH_TARGET:-5090}"
 SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--T -o BatchMode=yes -o ConnectTimeout=10}"
 BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-}"
 TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
-SYNC_GATE_SECONDS="${CODEX_TOKEN_SYNC_GATE_SECONDS:-259200}"
+ALERT_BEFORE_SECONDS="${CODEX_TOKEN_SYNC_ALERT_BEFORE_SECONDS:-259200}"
 STRIP_REFRESH_TOKEN="${CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN:-1}"
 EXTRA_GLOBS="${CODEX_TOKEN_SYNC_EXTRA_GLOBS:-}"
 INSTALL_TIMER=1
@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
     --ssh-options) shift; SSH_OPTIONS="$1" ;;
     --broker-cmd) shift; BROKER_CMD="$1" ;;
     --emails) shift; TARGET_EMAILS="$1" ;;
-    --gate-seconds) shift; SYNC_GATE_SECONDS="$1" ;;
+    --gate-seconds|--alert-before-seconds) shift; ALERT_BEFORE_SECONDS="$1" ;;
     --extra-globs) shift; EXTRA_GLOBS="$1" ;;
     --keep-refresh-token) STRIP_REFRESH_TOKEN=0 ;;
     --no-timer) INSTALL_TIMER=0 ;;
@@ -60,7 +60,7 @@ BROKER_CMD=$BROKER_CMD
 BROKER_SCRIPT=$INSTALL_DIR/codex-token-broker.py
 CLEAN_HISTORY=1
 TARGET_EMAILS=$TARGET_EMAILS
-SYNC_GATE_SECONDS=$SYNC_GATE_SECONDS
+ALERT_BEFORE_SECONDS=$ALERT_BEFORE_SECONDS
 STRIP_REFRESH_TOKEN=$STRIP_REFRESH_TOKEN
 EXTRA_AUTH_GLOBS=$EXTRA_GLOBS
 EOF
@@ -186,4 +186,4 @@ echo "Commands:"
 echo "  refresh list        # list managed accounts and mark the current Orca account"
 echo "  refresh <email>     # refresh the specified managed account on 5090"
 echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --status"
-echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet   # hourly sync: fetch all, auto-refresh active if <3d"
+echo "  $PYTHON $INSTALL_DIR/codex-token-sync.py --once --quiet   # hourly sync: fetch all; remind when expiring/expired (no auto-refresh)"

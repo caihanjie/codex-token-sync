@@ -47,8 +47,10 @@ def load_config():
         "BROKER_SCRIPT": os.environ.get("CODEX_TOKEN_SYNC_BROKER_SCRIPT", DEFAULT_BROKER_SCRIPT),
         "CLEAN_HISTORY": os.environ.get("CODEX_TOKEN_SYNC_CLEAN_HISTORY", "1"),
         "TARGET_EMAILS": os.environ.get("CODEX_TOKEN_SYNC_EMAILS", DEFAULT_EMAILS),
-        "SYNC_GATE_SECONDS": os.environ.get(
-            "CODEX_TOKEN_SYNC_GATE_SECONDS", str(DEFAULT_SYNC_GATE_SECONDS)),
+        "ALERT_BEFORE_SECONDS": os.environ.get(
+            "CODEX_TOKEN_SYNC_ALERT_BEFORE_SECONDS",
+            os.environ.get("CODEX_TOKEN_SYNC_GATE_SECONDS", str(DEFAULT_SYNC_GATE_SECONDS))),
+        "ALERT_COOLDOWN_SECONDS": os.environ.get("CODEX_TOKEN_SYNC_ALERT_COOLDOWN_SECONDS", "86400"),
         "STRIP_REFRESH_TOKEN": os.environ.get("CODEX_TOKEN_SYNC_STRIP_REFRESH_TOKEN", "1"),
         "EXTRA_AUTH_GLOBS": os.environ.get("CODEX_TOKEN_SYNC_EXTRA_GLOBS", ""),
         "REFRESH_ACCOUNT": os.environ.get("CODEX_TOKEN_SYNC_REFRESH_ACCOUNT", ""),
@@ -67,7 +69,8 @@ def load_config():
                 if key in config and os.environ.get("CODEX_TOKEN_SYNC_" + key) is None:
                     config[key] = value
     config["emails"] = {e.strip().lower() for e in config["TARGET_EMAILS"].split(",") if e.strip()}
-    config["sync_gate"] = int(float(config["SYNC_GATE_SECONDS"]))
+    config["sync_gate"] = int(float(config["ALERT_BEFORE_SECONDS"]))
+    config["alert_cooldown"] = int(float(config["ALERT_COOLDOWN_SECONDS"]))
     config["strip_refresh"] = config["STRIP_REFRESH_TOKEN"].strip() not in ("0", "false", "False", "no")
     config["clean_history"] = config["CLEAN_HISTORY"].strip() not in ("0", "false", "False", "no")
     config["broker_script"] = os.path.expanduser(config["BROKER_SCRIPT"])
@@ -261,6 +264,115 @@ def log(config, message):
         pass
 
 
+def format_remaining(seconds):
+    if seconds <= 0:
+        return "expired"
+    days, rem = divmod(int(seconds), 86400)
+    hours = rem // 3600
+    if days > 0:
+        return f"{days}d{hours}h"
+    minutes = (rem % 3600) // 60
+    return f"{hours}h{minutes}m"
+
+
+def desktop_notify(title, message):
+    try:
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            def esc(text):
+                return text.replace("\\", "\\\\").replace('"', '\\"')
+            script = f'display notification "{esc(message)}" with title "{esc(title)}"'
+            subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+            return True
+        if shutil.which("notify-send") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            subprocess.run(["notify-send", title, message], capture_output=True, text=True, timeout=10)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def update_alerts(config, entries, quiet):
+    state_dir = os.path.expanduser("~/.local/state/codex-token-sync")
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+    except Exception:
+        return
+    threshold = config["sync_gate"]
+    now = time.time()
+    latest = {}
+    for e in entries:
+        if e["email"] not in config["emails"]:
+            continue
+        cur = latest.get(e["email"])
+        if cur is None or e["remaining"] < cur["remaining"]:
+            latest[e["email"]] = e
+    active_email = detect_active_email(config)
+    alerts = []
+    for email, e in sorted(latest.items()):
+        if e["remaining"] <= threshold:
+            status = "expired" if e["remaining"] <= 0 else "expiring"
+            is_current = bool(active_email and email == active_email)
+            if status == "expired":
+                text = f"{email} token expired; run: refresh {email}"
+            else:
+                text = f"{email} token expires in {format_remaining(e['remaining'])}; run: refresh {email}"
+            if is_current:
+                text += " (current Orca account)"
+            alerts.append({
+                "email": email,
+                "status": status,
+                "remaining_seconds": e["remaining"],
+                "exp": iso_from_epoch(e["exp"]),
+                "current": is_current,
+                "message": text,
+            })
+    state_path = os.path.join(state_dir, "alert-notify-state.json")
+    try:
+        with open(state_path) as fh:
+            notify_state = json.load(fh)
+    except Exception:
+        notify_state = {}
+    active_emails = set()
+    for a in alerts:
+        email = a["email"]
+        active_emails.add(email)
+        prev = notify_state.get(email, {})
+        changed = prev.get("status") != a["status"]
+        last = float(prev.get("last_notified", 0) or 0)
+        if changed or (now - last) >= config["alert_cooldown"]:
+            title = "Codex token expired" if a["status"] == "expired" else "Codex token expiring soon"
+            delivered = desktop_notify(title, a["message"])
+            notify_state[email] = {
+                "status": a["status"],
+                "last_notified": now,
+                "desktop": delivered,
+            }
+            log(config, f"ALERT {a['status']} {email} desktop={delivered}")
+            if not quiet:
+                print(f"ALERT: {a['message']}", file=sys.stderr)
+    for email in list(notify_state.keys()):
+        if email not in active_emails:
+            del notify_state[email]
+    try:
+        write_json_atomic(state_path, notify_state, 0o600)
+    except Exception:
+        pass
+    try:
+        write_json_atomic(os.path.join(state_dir, "alert.json"),
+                          {"updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                           "alerts": alerts}, 0o600)
+    except Exception:
+        pass
+    try:
+        alert_txt = os.path.join(state_dir, "alert.txt")
+        with open(alert_txt, "w") as fh:
+            for a in alerts:
+                fh.write(f"[codex-token-sync] {a['message']}\n")
+        os.chmod(alert_txt, 0o600)
+    except Exception:
+        pass
+
+
 def load_entries(config, discovered, now):
     entries = []
     for path, source_label in discovered:
@@ -386,9 +498,15 @@ def print_list(config, entries):
             continue
         seen.add(key)
         marker = " (CURRENT)" if active_email and e["email"] == active_email else ""
-        print(f"{e['email']}{marker}: source={e['source']} remaining={e['remaining']}s "
-              f"exp={iso_from_epoch(e['exp'])} refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
-              f"path={e['path']}")
+        if e["remaining"] <= 0:
+            alert_status = "EXPIRED"
+        elif e["remaining"] <= config["sync_gate"]:
+            alert_status = "EXPIRING"
+        else:
+            alert_status = "ok"
+        print(f"{e['email']}{marker} [{alert_status}, {format_remaining(e['remaining'])}]: "
+              f"source={e['source']} exp={iso_from_epoch(e['exp'])} "
+              f"refresh_stripped={not bool(e['tokens'].get('refresh_token'))} path={e['path']}")
     if not seen:
         print("No managed local auth.json found.")
 
@@ -482,15 +600,15 @@ def main():
                     log(config, f"ERROR {action} {email}: {exc}")
                     if not args.quiet:
                         print(f"{email}: request failed: {exc}", file=sys.stderr)
+            update_alerts(config, entries, args.quiet)
             return exit_code
 
         # Default scheduled sync: fetch latest token for every managed account.
         # Only the currently enabled/active account is auto-refreshed when its token
         # has less than SYNC_GATE_SECONDS left; other accounts are fetch-only.
-        active_email = detect_active_email(config)
         emails_to_call = sorted(by_email.keys())
         for email in emails_to_call:
-            mode = "auto" if (active_email and email == active_email) else "fetch"
+            mode = "fetch"
             try:
                 payload = ask_broker(config, email, mode=mode)
                 changed_any = False
@@ -509,6 +627,7 @@ def main():
                 log(config, f"ERROR {mode} {email}: {exc}")
                 if not args.quiet:
                     print(f"{email}: request failed: {exc}", file=sys.stderr)
+        update_alerts(config, entries, args.quiet)
         if not args.quiet and not emails_to_call:
             print("No managed auth.json found locally.")
         return exit_code

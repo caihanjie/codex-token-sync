@@ -9,12 +9,17 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090 for o
 - Only accounts whose `id_token` email is in `TARGET_EMAILS` are touched (default: `suixuan1128@gmail.com`, `wenjiawen0707@gmail.com`, `senzai2613@gmail.com`). `hanjiecai.c@gmail.com` and other accounts are never touched.
 - Local `refresh_token` is emptied by default (`STRIP_REFRESH_TOKEN=1`), immediately on install (`--sanitize-only`, no SSH) and re-checked every run, so local Orca/Codex can never self-refresh/rotate the shared refresh token.
 
-### Default sync: hourly, fetch all + auto-refresh only the active account
+### Default sync: hourly, fetch all, no auto-refresh, alert on near expiry/expiry
 
 - Hourly timer (launchd / systemd user timer / cron) runs `codex-token-sync.py --once`. There is no codex pre-exec hook.
-- Every managed account found locally is fetched (latest token from 5090, no refresh).
-- Only the currently enabled/active Orca account (from `orca account list --json` active Codex account; **no fallback to system `~/.codex`**) is auto-refreshed when its token has less than 3 days left (broker `--refresh-if-needed --skew-seconds 259200`). If Orca is unavailable or its active account is `system`, no account is auto-refreshed.
-- Other managed accounts remain fetch-only; non-managed accounts such as `hanjiecai` are untouched.
+- Every managed account found locally is fetched (latest token from 5090, no refresh is ever automatic).
+- Alerts are raised for managed accounts whose access token is expired or has less than 3 days left (`ALERT_BEFORE_SECONDS`, default 259200):
+  - writes `~/.local/state/codex-token-sync/alert.json` and `alert.txt`;
+  - sends a desktop notification (`osascript` on macOS, `notify-send` on Linux with a display);
+  - dedupes per account/status for 24h (`ALERT_COOLDOWN_SECONDS`, default 86400);
+  - the `codex` wrapper (`orca-codex-follow`) prints `alert.txt` to stderr on launch;
+  - `refresh list` marks accounts as `EXPIRING` / `EXPIRED` and marks the current Orca account.
+- The currently enabled Orca account is only used for marking `(CURRENT)`; there is **no fallback to system `~/.codex`**.
 
 ### Explicit refresh command
 
@@ -69,7 +74,8 @@ Config lives at `~/.local/codex-token-sync/config`:
 - `BROKER_SCRIPT` (local path to `codex-token-broker.py`, streamed over SSH stdin)
 - `BROKER_CMD` (optional explicit remote command; empty = stream `BROKER_SCRIPT` via stdin)
 - `TARGET_EMAILS` (comma-separated)
-- `SYNC_GATE_SECONDS` (default `259200` = 3 days; auto-refresh threshold for the active account)
+- `ALERT_BEFORE_SECONDS` (default `259200` = 3 days; alert threshold)
+- `ALERT_COOLDOWN_SECONDS` (default `86400`; per-account/status notification dedupe window)
 - `STRIP_REFRESH_TOKEN` (`1`/`0`)
 - `CLEAN_HISTORY` (`1`/`0`)
 - `REFRESH_ACCOUNT` (optional default account for `refresh` without argument)
@@ -79,7 +85,7 @@ CLI:
 
 ```bash
 codex-token-sync.py --status
-codex-token-sync.py --once              # fetch all managed accounts; auto-refresh active one if <3d
+codex-token-sync.py --once              # fetch all managed accounts; alert if expiring/expired
 codex-token-sync.py --refresh list      # list managed accounts + current Orca account
 codex-token-sync.py --refresh EMAIL     # force-refresh EMAIL + fetch others
 codex-token-sync.py --sanitize-only     # empty local refresh_token only; no SSH

@@ -146,6 +146,9 @@ EOF
   fi
 fi
 
+"$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --sanitize-only --quiet >/dev/null 2>&1 || true
+echo "Local refresh_token values for managed accounts (if any) were emptied without contacting $SSH_TARGET."
+
 echo
 echo "Checking SSH to $SSH_TARGET (read-only; nothing is installed on the remote host)..."
 if ssh $SSH_OPTIONS "$SSH_TARGET" true >/dev/null 2>&1; then

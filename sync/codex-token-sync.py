@@ -251,6 +251,8 @@ def main():
     parser.add_argument("--once", action="store_true", help="Sync once and exit (default)")
     parser.add_argument("--force", action="store_true", help="Request refresh even if not near expiry")
     parser.add_argument("--status", action="store_true", help="Show discovered auth files without syncing")
+    parser.add_argument("--sanitize-only", action="store_true",
+                        help="Only empty refresh_token in matching local auth files; never contacts the remote host")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
     config = load_config()
@@ -284,6 +286,21 @@ def main():
             print(f"{path}: email={email} remaining={remaining}s exp={iso_from_epoch(exp)} "
                   f"refresh_stripped={not bool(tokens.get('refresh_token'))} "
                   f"would_sync={'yes' if (args.force or remaining <= config['sync_gate']) else 'no'}")
+            continue
+        if config["strip_refresh"] and tokens.get("refresh_token"):
+            stripped = dict(data)
+            stripped_tokens = dict(tokens)
+            stripped_tokens["refresh_token"] = ""
+            stripped["tokens"] = stripped_tokens
+            write_json_atomic(path, stripped, 0o600)
+            log(config, f"stripped local refresh_token {path} email={email}")
+            if not args.quiet:
+                print(f"{path}: {email} local refresh_token emptied")
+            data = stripped
+            tokens = stripped_tokens
+            if args.sanitize_only:
+                continue
+        elif args.sanitize_only:
             continue
         if not args.force and remaining > config["sync_gate"]:
             continue

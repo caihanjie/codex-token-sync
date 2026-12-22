@@ -25,7 +25,7 @@ import time
 
 DEFAULT_EMAILS = "suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com"
 DEFAULT_SSH_TARGET = "5090"
-DEFAULT_SSH_OPTIONS = "-o BatchMode=yes -o ConnectTimeout=10"
+DEFAULT_SSH_OPTIONS = "-T -o BatchMode=yes -o ConnectTimeout=10"
 DEFAULT_BROKER_CMD = ""
 DEFAULT_SYNC_GATE_SECONDS = 3 * 24 * 3600
 EPHEMERAL_MARKER = "codex-token-sync-ephemeral"
@@ -198,7 +198,7 @@ def cleanup_remote(config):
     if not config["clean_history"]:
         return
     try:
-        run_ssh(config, "python3 -", input_text=CLEANUP_SCRIPT, timeout=20)
+        run_ssh(config, "HISTFILE=/dev/null python3 -", input_text=CLEANUP_SCRIPT, timeout=20)
     except Exception:
         pass
 
@@ -206,7 +206,7 @@ def cleanup_remote(config):
 def ask_broker(config, email, force=False):
     try:
         if config["BROKER_CMD"].strip():
-            remote = config["BROKER_CMD"] + " --email " + shlex.quote(email)
+            remote = "HISTFILE=/dev/null " + config["BROKER_CMD"] + " --email " + shlex.quote(email)
             if force:
                 remote += " --force"
             proc = run_ssh(config, remote, timeout=60)
@@ -216,7 +216,7 @@ def ask_broker(config, email, force=False):
                 raise RuntimeError(f"broker script not found locally: {script_path}")
             with open(script_path) as fh:
                 source = fh.read()
-            remote = ("python3 - --ephemeral-marker " + EPHEMERAL_MARKER +
+            remote = ("HISTFILE=/dev/null python3 - --ephemeral-marker " + EPHEMERAL_MARKER +
                       " --email " + shlex.quote(email))
             if force:
                 remote += " --force"

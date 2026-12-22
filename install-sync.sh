@@ -5,7 +5,7 @@ SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INSTALL_DIR="${CODEX_TOKEN_SYNC_DIR:-$HOME/.local/codex-token-sync}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-token-sync"
 SSH_TARGET="${CODEX_TOKEN_SYNC_SSH_TARGET:-5090}"
-SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--o BatchMode=yes -o ConnectTimeout=10}"
+SSH_OPTIONS="${CODEX_TOKEN_SYNC_SSH_OPTIONS:--T -o BatchMode=yes -o ConnectTimeout=10}"
 BROKER_CMD="${CODEX_TOKEN_SYNC_BROKER_CMD:-}"
 TARGET_EMAILS="${CODEX_TOKEN_SYNC_EMAILS:-suixuan1128@gmail.com,wenjiawen0707@gmail.com,senzai2613@gmail.com}"
 SYNC_GATE_SECONDS="${CODEX_TOKEN_SYNC_GATE_SECONDS:-259200}"

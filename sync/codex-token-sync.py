@@ -124,6 +124,43 @@ def write_json_atomic(path, data, mode=0o600):
         raise
 
 
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def account_times_path():
+    return os.path.join(os.path.expanduser("~/.local/state/codex-token-sync"), "account-times.json")
+
+
+def load_account_times():
+    try:
+        with open(account_times_path()) as fh:
+            data = json.load(fh)
+        accounts = data.get("accounts") if isinstance(data, dict) else None
+        return accounts if isinstance(accounts, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_account_time(email, sync=False, refresh=False):
+    if not email:
+        return
+    email = email.lower()
+    accounts = load_account_times()
+    record = dict(accounts.get(email) or {}) if isinstance(accounts.get(email), dict) else {}
+    stamp = now_iso()
+    if sync:
+        record["last_sync_at"] = stamp
+    if refresh:
+        record["last_refresh_at"] = stamp
+    accounts[email] = record
+    try:
+        os.makedirs(os.path.dirname(account_times_path()), exist_ok=True)
+        write_json_atomic(account_times_path(), {"accounts": accounts}, 0o600)
+    except Exception:
+        pass
+
+
 def discover_auth_paths(config):
     home = os.path.expanduser("~")
     candidates = []
@@ -479,6 +516,7 @@ def detect_active_email(config):
 
 def print_list(config, entries):
     active_email = detect_active_email(config)
+    times = load_account_times()
     print(f"Current Orca account: {active_email or '<none/managed unavailable>'}")
     seen = set()
     for e in entries:
@@ -495,9 +533,12 @@ def print_list(config, entries):
             alert_status = "EXPIRING"
         else:
             alert_status = "ok"
+        record = times.get(e["email"]) if isinstance(times.get(e["email"]), dict) else {}
         print(f"{e['email']}{marker} [{alert_status}, {format_remaining(e['remaining'])}]: "
               f"source={e['source']} exp={iso_from_epoch(e['exp'])} "
-              f"refresh_stripped={not bool(e['tokens'].get('refresh_token'))} path={e['path']}")
+              f"refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
+              f"last_sync={record.get('last_sync_at') or '-'} "
+              f"last_refresh={record.get('last_refresh_at') or '-'} path={e['path']}")
     if not seen:
         print("No managed local auth.json found.")
 
@@ -508,6 +549,10 @@ def main():
     parser.add_argument("--fetch-all", action="store_true", help="Fetch-only sync bypassing the 3-day gate")
     parser.add_argument("--refresh", default=None, metavar="EMAIL",
                         help="Refresh the specified account (EMAIL), or use 'list' to show accounts and the current account")
+    parser.add_argument("--refresh-account", default=None, metavar="EMAIL",
+                        help="Explicitly refresh only this managed account on the canonical host")
+    parser.add_argument("--fetch-account", "--fetch", dest="fetch_account", default=None, metavar="EMAIL",
+                        help="Fetch-only sync of the latest token for only this managed account (no refresh)")
     parser.add_argument("--status", action="store_true", help="Show discovered auth files without contacting remote")
     parser.add_argument("--sanitize-only", action="store_true",
                         help="Only empty refresh_token in matching local auth files; never contacts the remote host")
@@ -538,6 +583,11 @@ def main():
             print("Usage: refresh list | refresh <email>", file=sys.stderr)
         return 2
 
+    if sum(1 for value in (args.refresh, args.refresh_account, args.fetch_account) if value is not None) > 1:
+        if not args.quiet:
+            print("Use only one of --refresh, --refresh-account, --fetch-account", file=sys.stderr)
+        return 2
+
     lock_handle = acquire_local_lock()
     if lock_handle is None:
         return 0
@@ -555,6 +605,41 @@ def main():
         by_email = {}
         for e in managed:
             by_email.setdefault(e["email"], []).append(e)
+
+        if args.fetch_account is not None or args.refresh_account is not None:
+            explicit = args.refresh_account is not None
+            target = ((args.refresh_account if explicit else args.fetch_account) or "").strip().lower()
+            if not target:
+                if not args.quiet:
+                    print("Usage: --refresh-account <email> | --fetch-account <email>", file=sys.stderr)
+                return 2
+            if target not in config["emails"]:
+                if not args.quiet:
+                    print(f"Account {target} is not managed; refusing. Use: refresh list", file=sys.stderr)
+                return 1
+            mode = "refresh" if explicit else "fetch"
+            action = "refreshed" if explicit else "fetched"
+            try:
+                payload = ask_broker(config, target, mode=mode)
+                changed_any = False
+                for e in by_email.get(target, []):
+                    if apply_payload(config, e, payload):
+                        changed_any = True
+                record_account_time(target, sync=True, refresh=explicit)
+                log(config, f"{action} {target} mode={mode} single=true local_changed={changed_any}")
+                if not args.quiet:
+                    exp = iso_from_epoch(payload.get("access_exp_epoch"))
+                    extra = "" if by_email.get(target) else " (no local auth.json for this account)"
+                    print(f"{target}: {action} on 5090 (mode={mode}), access_exp={exp}{extra}")
+                    if payload.get("access_exp_epoch") and payload["access_exp_epoch"] <= time.time():
+                        print(f"Warning: {target} is still expired; run: refresh {target}", file=sys.stderr)
+            except Exception as exc:
+                exit_code = 1
+                log(config, f"ERROR {action} {target}: {exc}")
+                if not args.quiet:
+                    print(f"{target}: request failed: {exc}", file=sys.stderr)
+            update_alerts(config, entries, args.quiet)
+            return exit_code
 
         if args.refresh is not None:
             target = (args.refresh or "").strip().lower()
@@ -579,6 +664,7 @@ def main():
                     for e in by_email.get(email, []):
                         if apply_payload(config, e, payload):
                             changed_any = True
+                    record_account_time(email, sync=True, refresh=do_refresh)
                     log(config, f"{action} {email} broker_refreshed={payload.get('refreshed')} local_changed={changed_any}")
                     if not args.quiet:
                         exp = iso_from_epoch(payload.get("access_exp_epoch"))
@@ -606,6 +692,7 @@ def main():
                 for e in by_email.get(email, []):
                     if apply_payload(config, e, payload):
                         changed_any = True
+                record_account_time(email, sync=True)
                 action = "refreshed" if payload.get("refreshed") else "fetched"
                 log(config, f"{action} {email} mode={mode} local_changed={changed_any}")
                 if not args.quiet:

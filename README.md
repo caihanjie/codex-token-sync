@@ -52,6 +52,7 @@ cd codex-token-sync
 This installs:
 
 - `~/.local/codex-token-sync/codex-token-sync.py`, `codex-token-broker.py`, `refresh`, `config`
+- per-account timestamps `~/.local/state/codex-token-sync/account-times.json` (`last_sync_at`, `last_refresh_at`)
 - `~/.local/bin/refresh`
 - a hourly timer (launchd on macOS, systemd user timer or crontab on Linux)
 - empties existing local `refresh_token` values for the 3 managed accounts (local only, no SSH)

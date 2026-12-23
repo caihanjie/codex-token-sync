@@ -5,9 +5,9 @@ Keep Codex tokens for a few accounts in sync with one canonical host (5090 for o
 ## How it works
 
 - **5090 (canonical token host)**: owns the usable refresh tokens. Nothing is installed or left on 5090. The local script streams the broker script to `ssh -T 5090 python3 - ...` over stdin.
-- **Local machines (74 / mac)**: scan Orca managed `codex-accounts/*/home/auth.json` (macOS `~/Library/Application Support/orca`, Linux `~/.config/orca` / `~/.orca` / `$ORCA_USER_DATA_PATH`) and `~/.codex/auth.json`.
+- **Local machines (74 / mac / dsw)**: scan Orca managed `codex-accounts/*/home/auth.json` (macOS `~/Library/Application Support/orca`, Linux `~/.config/orca` / `~/.orca` / `$ORCA_USER_DATA_PATH`) and `~/.codex/auth.json`.
 - Only accounts whose `id_token` email is in `TARGET_EMAILS` are touched (default: `suixuan1128@gmail.com`, `wenjiawen0707@gmail.com`, `senzai2613@gmail.com`). `hanjiecai.c@gmail.com` and other accounts are never touched.
-- Local `refresh_token` is emptied by default (`STRIP_REFRESH_TOKEN=1`), immediately on install (`--sanitize-only`, no SSH) and re-checked every run, so local Orca/Codex can never self-refresh/rotate the shared refresh token.
+- Local `refresh_token` is replaced with the fixed, unusable placeholder `disabled` by default (`STRIP_REFRESH_TOKEN=1`), immediately on install (`--sanitize-only`, no SSH) and re-checked every run, so local Orca/Codex can never self-refresh/rotate the shared refresh token.
 
 ### Default sync: hourly, fetch all, no auto-refresh, alert on near expiry/expiry
 
@@ -41,12 +41,12 @@ refresh <email>      # refresh the specified managed account on 5090 (email is r
 
 ## Install on 74 / mac (nothing to install on 5090)
 
-Prereqs: SSH can reach 5090 as `5090` (`ssh 5090 true`) or pass `--ssh-target user@host`.
+Prereqs: Mac and 74 can reach `dmdsw`, where the existing `Host 5090` SSH entry reaches the canonical token host.
 
 ```bash
 git clone https://github.com/caihanjie/codex-token-sync.git
 cd codex-token-sync
-./install-sync.sh --ssh-target 5090
+./install-sync.sh --ssh-target 5090 --ssh-via dmdsw
 ```
 
 This installs:
@@ -55,7 +55,7 @@ This installs:
 - per-account timestamps `~/.local/state/codex-token-sync/account-times.json` (`last_sync_at`, `last_refresh_at`)
 - `~/.local/bin/refresh`
 - a hourly timer (launchd on macOS, systemd user timer or crontab on Linux)
-- empties existing local `refresh_token` values for the 3 managed accounts (local only, no SSH)
+- replaces existing local `refresh_token` values with `disabled` for the 3 managed accounts (local only, no SSH)
 
 Verify:
 
@@ -89,14 +89,14 @@ codex-token-sync.py --status
 codex-token-sync.py --once              # fetch all managed accounts; alert if expiring/expired
 codex-token-sync.py --refresh list      # list managed accounts + current Orca account
 codex-token-sync.py --refresh EMAIL     # force-refresh EMAIL + fetch others
-codex-token-sync.py --sanitize-only     # empty local refresh_token only; no SSH
+codex-token-sync.py --sanitize-only     # replace local refresh_token with placeholder only; no SSH
 ```
 
 ## Safety notes
 
 - Never copy `auth.json` from another machine as a new login; this tool only mirrors tokens from 5090, and only 5090 holds a usable refresh token.
-- If 5090 is unreachable when a local token expires, local Codex cannot self-refresh (refresh token is empty) and fails cleanly instead of rotating/revoking the shared token family.
-- `dmdsw` is intentionally not managed by this tool.
+- If 5090 is unreachable when a local token expires, local Codex cannot self-refresh (refresh token is an unusable placeholder) and fails cleanly instead of rotating/revoking the shared token family.
+- The DSW jump host may also run the local synchronizer using its existing `Host 5090` SSH configuration.
 
 ## Uninstall
 

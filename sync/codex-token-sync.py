@@ -7,7 +7,7 @@ Default behavior (daily timer + pre-exec hook):
 - Only accounts whose id_token email is in TARGET_EMAILS are touched.
 - When a local access token has <= SYNC_GATE_SECONDS left, streams the broker
   script over `ssh -T <target> python3 -` (fetch-only), writes the latest
-  tokens locally atomically, and empties local refresh_token.
+  tokens locally atomically, and replaces local refresh_token with a non-credential placeholder.
 
 Explicit refresh command (`refresh [email]` / `--refresh [email]`):
 - Refreshes only the specified account, or the currently active/enabled account
@@ -35,6 +35,7 @@ DEFAULT_SSH_TARGET = "5090"
 DEFAULT_SSH_OPTIONS = "-T -o BatchMode=yes -o ConnectTimeout=10"
 DEFAULT_BROKER_CMD = ""
 DEFAULT_SYNC_GATE_SECONDS = 3 * 24 * 3600
+REFRESH_TOKEN_PLACEHOLDER = "disabled"
 EPHEMERAL_MARKER = "codex-token-sync-ephemeral"
 DEFAULT_BROKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "codex-token-broker.py")
 
@@ -428,16 +429,16 @@ def load_entries(config, discovered, now):
 def sanitize_entry(config, entry, quiet):
     if not config["strip_refresh"]:
         return
-    if not entry["tokens"].get("refresh_token"):
+    if entry["tokens"].get("refresh_token") == REFRESH_TOKEN_PLACEHOLDER:
         return
     stripped = dict(entry["data"])
     stripped_tokens = dict(entry["tokens"])
-    stripped_tokens["refresh_token"] = ""
+    stripped_tokens["refresh_token"] = REFRESH_TOKEN_PLACEHOLDER
     stripped["tokens"] = stripped_tokens
     write_json_atomic(entry["path"], stripped, 0o600)
     log(config, f"stripped local refresh_token {entry['path']} email={entry['email']}")
     if not quiet:
-        print(f"{entry['path']}: {entry['email']} local refresh_token emptied")
+        print(f"{entry['path']}: {entry['email']} local refresh_token replaced with placeholder")
     entry["data"] = stripped
     entry["tokens"] = stripped_tokens
 
@@ -459,7 +460,7 @@ def apply_payload(config, entry, payload):
     updated_tokens = {
         "id_token": new_tokens["id_token"],
         "access_token": new_tokens["access_token"],
-        "refresh_token": "" if config["strip_refresh"] else new_tokens.get("refresh_token", ""),
+        "refresh_token": REFRESH_TOKEN_PLACEHOLDER if config["strip_refresh"] else new_tokens.get("refresh_token", ""),
         "account_id": new_account_id or existing_account_id,
     }
     updated["tokens"] = updated_tokens
@@ -536,7 +537,7 @@ def print_list(config, entries):
         record = times.get(e["email"]) if isinstance(times.get(e["email"]), dict) else {}
         print(f"{e['email']}{marker} [{alert_status}, {format_remaining(e['remaining'])}]: "
               f"source={e['source']} exp={iso_from_epoch(e['exp'])} "
-              f"refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
+              f"refresh_stripped={e['tokens'].get('refresh_token') in (None, '', REFRESH_TOKEN_PLACEHOLDER)} "
               f"last_sync={record.get('last_sync_at') or '-'} "
               f"last_refresh={record.get('last_refresh_at') or '-'} path={e['path']}")
     if not seen:
@@ -555,7 +556,7 @@ def main():
                         help="Fetch-only sync of the latest token for only this managed account (no refresh)")
     parser.add_argument("--status", action="store_true", help="Show discovered auth files without contacting remote")
     parser.add_argument("--sanitize-only", action="store_true",
-                        help="Only empty refresh_token in matching local auth files; never contacts the remote host")
+                        help="Only replace refresh_token with a placeholder in matching local auth files; never contacts the remote host")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args()
 
@@ -570,7 +571,7 @@ def main():
                 print(f"{e['path']}: source={e['source']} email={e['email'] or '<unknown>'} skipped (not managed)")
                 continue
             print(f"{e['path']}: source={e['source']} email={e['email']} remaining={e['remaining']}s "
-                  f"exp={iso_from_epoch(e['exp'])} refresh_stripped={not bool(e['tokens'].get('refresh_token'))} "
+                  f"exp={iso_from_epoch(e['exp'])} refresh_stripped={e['tokens'].get('refresh_token') in (None, '', REFRESH_TOKEN_PLACEHOLDER)} "
                   f"near_expiry={'yes' if e['remaining'] <= config['sync_gate'] else 'no'}")
         return 0
 

@@ -155,7 +155,7 @@ EOF
 fi
 
 "$PYTHON" "$INSTALL_DIR/codex-token-sync.py" --sanitize-only --quiet >/dev/null 2>&1 || true
-echo "Local refresh_token values for managed accounts (if any) were emptied without contacting $SSH_TARGET."
+echo "Local refresh_token values for managed accounts (if any) were replaced with a non-credential placeholder without contacting $SSH_TARGET."
 
 ensure_local_bin_in_path() {
   local rc candidate existing
